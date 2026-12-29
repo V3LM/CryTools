@@ -1,7 +1,7 @@
 ﻿{
     "FileVersion":  3,
-    "Version":  1,
-    "VersionName":  "1.0",
+    "Version":  2,
+    "VersionName":  "1.2.0",
     "FriendlyName":  "CryTools",
     "Description":  "CryTools editor plugin for Unreal Engine: GRP/VEG placement import, landscape utilities, and object editing helpers.",
     "Category":  "Tools",

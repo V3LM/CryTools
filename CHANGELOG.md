@@ -1,5 +1,19 @@
 ﻿# Changelog
 
+## [1.2.0] - 2026-12-29
+
+### Added
+
+- Separate Import, Static Meshes, Foliage, and Landscape categories in the dockable editor panel.
+- Conversion from selected static-mesh foliage instances to individual Static Mesh Actors.
+- Optional use of a saved Foliage Type for conversion, including in World Partition maps.
+- A Win64 packaging script and a build for Unreal Engine 5.6.1.
+
+### Fixed
+
+- Conversion to foliage preserves source actors when instance creation fails.
+- The converter reuses existing local foliage types in non-partitioned levels.
+
 ## [1.1.0] - 2026-04-05
 
 ### Added
