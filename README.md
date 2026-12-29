@@ -19,7 +19,7 @@ There is no separate plugin required for importer UI.
 
 ## Requirements
 
-- Unreal Engine 5.x (tested with UE 5.5).
+- Target Unreal Engine versions are 5.5, 5.6, 5.7, 5.8 and 5.9. The upstream plugin was tested on 5.5. Build and validate the updated plugin with the engine version you use.
 - C++ Unreal project.
 - Existing Unreal static meshes under configured **Asset Search Root** for `.grp` / `.veg` placement import.
 - Imported Cry meshes should keep names close to original `.cgf` / `.cga` / `.bld` filenames so placement import can resolve them.
@@ -37,7 +37,7 @@ There is no separate plugin required for importer UI.
 ### Import
 
 1. Open `Tools -> Open CryTools`.
-2. Expand `Import`.
+2. Select `Import`.
 3. Set **Asset Search Root** (for example `/Game/Objects`).
 4. Click **Import GRP (.grp)** or **Import VEG (.veg)**.
 
@@ -70,15 +70,31 @@ The plugin does not require the original Far Cry Editor XML files at runtime for
 
 If a map was built with custom Far Cry Editor entity prototypes, those custom mappings must be added manually. Add the custom entity `Name`, `Prototype Id`, and Cry model path to the embedded table, or provide the original custom `Editor/EntityLibrary/*.xml` files where CryTools can read them as a fallback source.
 
-### Edit Object
+### Static Meshes
 
-- **Snap Selected Meshes To Landscape**: moves selected actors with static mesh components so their pivot sits on landscape at same XY.
-- **Convert Selected To Foliage**: converts selected static mesh actors into foliage instances.
+- **Snap to Landscape** moves selected actors with static mesh components so their pivot sits on the Landscape at the same XY.
+- **Export Selected Actors to JSON** saves the current actor selection and its transforms to a JSON file.
 
-### Landscape Edit
+### Foliage
 
-- `Landscape Smooth` contains smoothing controls.
-- If landscape uses **Edit Layers**, disable them before running smooth.
+- **Convert Static Mesh Actors to Foliage** replaces the eligible selected actors with instances. Choose a saved **Foliage Type** to reuse its collision, culling and other settings across levels. When a type is set, only actors using that mesh are converted. World Partition requires a saved type. Non-partitioned levels can also use local types.
+- **Convert Foliage to Static Mesh Actors** restores one actor per selected static-mesh foliage instance in its level, with the same world transform and material overrides from its Foliage Type. Use **Select** or **Lasso** in Foliage Mode (`Shift+3`) to pick instances. Actor Foliage is excluded. Both conversions support editor Undo.
+- Levels still store their instance placements when a Foliage Type is shared.
+
+### Landscape
+
+- **Smooth Landscape** uses the selected Landscape and the controls in this category.
+- The tool requires a Landscape without **Edit Layers**. Keep layered landscapes intact.
+
+### Building version-specific Win64 packages
+
+Run the following from the plugin root with a matching MSVC toolchain for each editor:
+
+```powershell
+./Scripts/Build-Win64.ps1 -EngineRoot @('C:\Program Files\Epic Games\UE_5.5', 'C:\Program Files\Epic Games\UE_5.6')
+```
+
+Pass the installed UE 5.7, 5.8 and 5.9 paths the same way. Each build uses that engine installation's AutomationTool, writes a separate folder under `../CryToolsPackages`, and checks the generated engine version and Win64 editor DLL. Use the package for your engine's minor version. The same source can be built inside a C++ project without pinning the source descriptor to a minor version.
 
 ## Current Placement Transform Setup
 

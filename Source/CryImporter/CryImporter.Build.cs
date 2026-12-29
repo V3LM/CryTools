@@ -30,6 +30,7 @@ public class CryImporter : ModuleRules
                 "AssetTools",
                 "Landscape",
                 "Foliage",
+                "PropertyEditor",
                 "ContentBrowser",
                 "DesktopPlatform",
                 "Json",

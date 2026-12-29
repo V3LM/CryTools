@@ -11,10 +11,9 @@
 #include "Engine/StaticMeshSocket.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
-#include "InstancedFoliageActor.h"
 #include "Components/StaticMeshComponent.h"
 #include "Framework/Docking/TabManager.h"
-#include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "Framework/Commands/UIAction.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -33,21 +32,9 @@
 #include "LandscapeEdit.h"
 #include "LandscapeProxy.h"
 #include "ScopedTransaction.h"
-#include "Styling/AppStyle.h"
 #include "Subsystems/UnrealEditorSubsystem.h"
 #include "ToolMenus.h"
 #include "Widgets/Docking/SDockTab.h"
-#include "Widgets/Input/SButton.h"
-#include "Widgets/Input/SCheckBox.h"
-#include "Widgets/Input/SEditableTextBox.h"
-#include "Widgets/Input/SSpinBox.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SScrollBox.h"
-#include "Widgets/Layout/SExpandableArea.h"
-#include "Widgets/Layout/SSeparator.h"
-#include "Widgets/Layout/SUniformGridPanel.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/Text/STextBlock.h"
 #include "XmlParser.h"
 
 #define LOCTEXT_NAMESPACE "FCryImporterModule"
@@ -1268,303 +1255,6 @@ void FCryImporterModule::SetAssetSearchRootPath(const FString& InPath)
     AssetSearchRootPath = CryImporter::SanitizeAssetSearchRootPath(InPath);
 }
 
-TSharedRef<SDockTab> FCryImporterModule::OnSpawnPluginTab(const FSpawnTabArgs& SpawnTabArgs)
-{
-    return SNew(SDockTab)
-        .TabRole(ETabRole::NomadTab)
-        [
-            SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
-            .Padding(12.0f)
-            [
-                SNew(SScrollBox)
-                + SScrollBox::Slot()
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot()
-                    .AutoHeight()
-                    .Padding(0.0f, 0.0f, 0.0f, 10.0f)
-                    [
-                        SNew(STextBlock)
-                        .Text(LOCTEXT("PanelTitle", "CryTools"))
-                        .Font(FAppStyle::GetFontStyle("DetailsView.CategoryFontStyle"))
-                    ]
-                    + SVerticalBox::Slot()
-                    .AutoHeight()
-                    .Padding(0.0f, 0.0f, 0.0f, 10.0f)
-                    [
-                        SNew(SExpandableArea)
-                        .InitiallyCollapsed(false)
-                        .HeaderContent()
-                        [
-                            SNew(STextBlock)
-                            .Text(LOCTEXT("LandscapeEditSectionTitle", "Landscape Edit"))
-                            .Font(FAppStyle::GetFontStyle("DetailsView.CategoryFontStyle"))
-                        ]
-                        .BodyContent()
-                        [
-                            SNew(SBorder)
-                            .BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
-                            .Padding(FMargin(10.0f, 8.0f))
-                            [
-                                SNew(SVerticalBox)
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                .Padding(0.0f, 0.0f, 0.0f, 8.0f)
-                                [
-                                    SNew(STextBlock)
-                                    .Text(LOCTEXT("LandscapeEditIntro", "Landscape tools"))
-                                    .ColorAndOpacity(FSlateColor(FLinearColor(0.72f, 0.72f, 0.72f, 1.0f)))
-                                ]
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                [
-                                    SNew(SExpandableArea)
-                                    .InitiallyCollapsed(false)
-                                    .HeaderContent()
-                                    [
-                                        SNew(STextBlock)
-                                        .Text(LOCTEXT("LandscapeSmoothSectionTitle", "Landscape Smooth"))
-                                    ]
-                                    .BodyContent()
-                                    [
-                                        SNew(SBorder)
-                                        .BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
-                                        .Padding(FMargin(12.0f, 10.0f))
-                                        [
-                                            SNew(SVerticalBox)
-                                            + SVerticalBox::Slot()
-                                            .AutoHeight()
-                                            .Padding(0.0f, 0.0f, 0.0f, 6.0f)
-                                            [
-                                                SNew(STextBlock)
-                                                .Text(LOCTEXT("LandscapeSmoothSubLabel", "Nested tool: height smoothing"))
-                                                .ColorAndOpacity(FSlateColor(FLinearColor(0.72f, 0.72f, 0.72f, 1.0f)))
-                                            ]
-                                            + SVerticalBox::Slot()
-                                            .AutoHeight()
-                                            .Padding(0.0f, 0.0f, 0.0f, 8.0f)
-                                            [
-                                                SNew(STextBlock)
-                                                .AutoWrapText(true)
-                                                .Text(LOCTEXT("LandscapeSmoothHelp", "Select exactly one Landscape actor, then adjust Smooth Strength and click Auto Smooth."))
-                                            ]
-                                            + SVerticalBox::Slot()
-                                            .AutoHeight()
-                                            .Padding(0.0f, 0.0f, 0.0f, 6.0f)
-                                            [
-                                                SNew(SCheckBox)
-                                                .IsChecked_Raw(this, &FCryImporterModule::GetLandscapeSmoothBilateralState)
-                                                .OnCheckStateChanged_Raw(this, &FCryImporterModule::OnLandscapeSmoothBilateralChanged)
-                                                [
-                                                    SNew(STextBlock)
-                                                    .Text(LOCTEXT("LandscapeSmoothBilateral", "Preserve shape (bilateral)"))
-                                                ]
-                                            ]
-                                            + SVerticalBox::Slot()
-                                            .AutoHeight()
-                                            .Padding(0.0f, 0.0f, 0.0f, 6.0f)
-                                            [
-                                                SNew(SHorizontalBox)
-                                                + SHorizontalBox::Slot()
-                                                .AutoWidth()
-                                                .VAlign(VAlign_Center)
-                                                .Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                                                [
-                                                    SNew(STextBlock)
-                                                    .Text(LOCTEXT("LandscapeSmoothRangeSigmaLabel", "Height Preserve"))
-                                                ]
-                                                + SHorizontalBox::Slot()
-                                                .FillWidth(1.0f)
-                                                .VAlign(VAlign_Center)
-                                                [
-                                                    SNew(SEditableTextBox)
-                                                    .Text_Lambda([this]() { return FText::AsNumber(LandscapeSmoothRangeSigma); })
-                                                    .ToolTipText(LOCTEXT("LandscapeSmoothRangeSigmaTip", "Bilateral range sigma in heightmap units. Higher = more smoothing; lower = better edge/height preservation."))
-                                                    .OnTextCommitted_Raw(this, &FCryImporterModule::OnLandscapeSmoothRangeSigmaCommitted)
-                                                ]
-                                            ]
-                                            + SVerticalBox::Slot()
-                                            .AutoHeight()
-                                            .Padding(0.0f, 0.0f, 0.0f, 6.0f)
-                                            [
-                                                SNew(SCheckBox)
-                                                .IsChecked_Raw(this, &FCryImporterModule::GetLandscapeSmoothPreserveMeanState)
-                                                .OnCheckStateChanged_Raw(this, &FCryImporterModule::OnLandscapeSmoothPreserveMeanChanged)
-                                                [
-                                                    SNew(STextBlock)
-                                                    .Text(LOCTEXT("LandscapeSmoothPreserveMean", "Preserve average height"))
-                                                ]
-                                            ]
-                                            + SVerticalBox::Slot()
-                                            .AutoHeight()
-                                            [
-                                                SNew(SHorizontalBox)
-                                                + SHorizontalBox::Slot()
-                                                .AutoWidth()
-                                                .VAlign(VAlign_Center)
-                                                .Padding(0.0f, 0.0f, 10.0f, 0.0f)
-                                                [
-                                                    SNew(STextBlock)
-                                                    .Text(LOCTEXT("LandscapeSmoothStrengthLabel", "Smooth Strength"))
-                                                ]
-                                                + SHorizontalBox::Slot()
-                                                .FillWidth(1.0f)
-                                                .VAlign(VAlign_Center)
-                                                [
-                                                    SNew(SSpinBox<float>)
-                                                    .MinValue(0.0f)
-                                                    .MaxValue(1.0f)
-                                                    .MinSliderValue(0.0f)
-                                                    .MaxSliderValue(1.0f)
-                                                    .Delta(0.05f)
-                                                    .MinDesiredWidth(170.0f)
-                                                    .Value_Lambda([this]() { return LandscapeSmoothStrength; })
-                                                    .OnValueChanged_Lambda([this](float InValue) { LandscapeSmoothStrength = InValue; })
-                                                ]
-                                                + SHorizontalBox::Slot()
-                                                .AutoWidth()
-                                                .Padding(10.0f, 0.0f, 0.0f, 0.0f)
-                                                [
-                                                    SNew(SButton)
-                                                    .Text(LOCTEXT("LandscapeAutoSmoothButton", "Auto Smooth"))
-                                                    .OnClicked_Raw(this, &FCryImporterModule::HandleLandscapeSmoothClicked)
-                                                ]
-                                            ]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                    + SVerticalBox::Slot()
-                    .AutoHeight()
-                    .Padding(0.0f, 0.0f, 0.0f, 10.0f)
-                    [
-                        SNew(SExpandableArea)
-                        .InitiallyCollapsed(false)
-                        .HeaderContent()
-                        [
-                            SNew(STextBlock)
-                            .Text(LOCTEXT("EditObjectSectionTitle", "Edit Object"))
-                            .Font(FAppStyle::GetFontStyle("DetailsView.CategoryFontStyle"))
-                        ]
-                        .BodyContent()
-                        [
-                            SNew(SBorder)
-                            .BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
-                            .Padding(FMargin(10.0f, 8.0f))
-                            [
-                                SNew(SVerticalBox)
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                .Padding(0.0f, 0.0f, 0.0f, 6.0f)
-                                [
-                                    SNew(STextBlock)
-                                    .Text(LOCTEXT("EditObjectIntro", "Selected actor tools"))
-                                    .ColorAndOpacity(FSlateColor(FLinearColor(0.72f, 0.72f, 0.72f, 1.0f)))
-                                ]
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                [
-                                    SNew(SButton)
-                                    .Text(LOCTEXT("SnapSelectionToLandscapeButton", "Snap Selected Meshes To Landscape"))
-                                    .ToolTipText(LOCTEXT("SnapSelectionToLandscapeTooltip", "Moves selected StaticMesh actors so their pivot sits on the Landscape under the same XY position."))
-                                    .OnClicked_Raw(this, &FCryImporterModule::HandleSnapSelectionToLandscapeClicked)
-                                ]
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
-                                [
-                                    SNew(SButton)
-                                    .Text(LOCTEXT("ConvertSelectionToFoliageButtonText", "Convert Selected To Foliage"))
-                                    .ToolTipText(LOCTEXT("ConvertSelectionToFoliageTooltip", "Takes selected StaticMesh actors and converts them into foliage instances (InstancedFoliageActor)."))
-                                    .OnClicked_Raw(this, &FCryImporterModule::HandleConvertSelectionToFoliageClicked)
-                                ]
-                            ]
-                        ]
-                    ]
-                    + SVerticalBox::Slot()
-                    .AutoHeight()
-                    .Padding(0.0f, 0.0f, 0.0f, 8.0f)
-                    [
-                        SNew(SExpandableArea)
-                        .InitiallyCollapsed(false)
-                        .HeaderContent()
-                        [
-                            SNew(STextBlock)
-                            .Text(LOCTEXT("ImportSectionTitle", "Import"))
-                            .Font(FAppStyle::GetFontStyle("DetailsView.CategoryFontStyle"))
-                        ]
-                        .BodyContent()
-                        [
-                            SNew(SBorder)
-                            .BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
-                            .Padding(FMargin(10.0f, 8.0f))
-                            [
-                                SNew(SVerticalBox)
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                .Padding(0.0f, 0.0f, 0.0f, 6.0f)
-                                [
-                                    SNew(STextBlock)
-                                    .Text(LOCTEXT("CryImportIntro", "Placement import"))
-                                    .ColorAndOpacity(FSlateColor(FLinearColor(0.72f, 0.72f, 0.72f, 1.0f)))
-                                ]
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                .Padding(0.0f, 0.0f, 0.0f, 8.0f)
-                                [
-                                    SNew(SHorizontalBox)
-                                    + SHorizontalBox::Slot()
-                                    .AutoWidth()
-                                    .VAlign(VAlign_Center)
-                                    .Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                                    [
-                                        SNew(STextBlock)
-                                        .Text(LOCTEXT("AssetSearchRootLabel", "Asset Search Root"))
-                                    ]
-                                    + SHorizontalBox::Slot()
-                                    .FillWidth(1.0f)
-                                    [
-                                        SNew(SEditableTextBox)
-                                        .Text_Lambda([this]() { return FText::FromString(AssetSearchRootPath); })
-                                        .HintText(LOCTEXT("AssetSearchRootHint", "/Game/Objects"))
-                                        .OnTextCommitted_Raw(this, &FCryImporterModule::OnAssetSearchPathCommitted)
-                                    ]
-                                    + SHorizontalBox::Slot()
-                                    .AutoWidth()
-                                    .Padding(8.0f, 0.0f, 0.0f, 0.0f)
-                                    [
-                                        SNew(SButton)
-                                        .Text(LOCTEXT("AssetSearchRootReset", "Reset"))
-                                        .OnClicked_Raw(this, &FCryImporterModule::HandleResetAssetSearchPathClicked)
-                                    ]
-                                ]
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                [
-                                    SNew(SButton)
-                                    .Text(LOCTEXT("ImportButtonText", "Import GRP (.grp)"))
-                                    .OnClicked_Raw(this, &FCryImporterModule::HandleImportButtonClicked)
-                                ]
-                                + SVerticalBox::Slot()
-                                .AutoHeight()
-                                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
-                                [
-                                    SNew(SButton)
-                                    .Text(LOCTEXT("ImportVEGButtonText", "Import VEG (.veg)"))
-                                    .OnClicked_Raw(this, &FCryImporterModule::HandleImportVEGButtonClicked)
-                                ]
-
-                            ]
-                        ]
-                    ]
-                ]
-            ]
-        ];
-}
-
 FReply FCryImporterModule::HandleImportButtonClicked()
 {
     ImportButtonClicked();
@@ -1633,9 +1323,18 @@ FReply FCryImporterModule::HandleConvertSelectionToFoliageClicked()
 {
     if (!ConvertSelectedStaticMeshesToFoliage())
     {
+        FMessageDialog::Open(EAppMsgType::Ok, FoliageConversionError);
+    }
+    return FReply::Handled();
+}
+
+FReply FCryImporterModule::HandleConvertFoliageToActorsClicked()
+{
+    if (!ConvertSelectedFoliageToStaticMeshes())
+    {
         FMessageDialog::Open(
             EAppMsgType::Ok,
-            LOCTEXT("ConvertSelectionToFoliageFailed", "Convert to foliage failed. Select one or more StaticMesh actors in the level."));
+            LOCTEXT("ConvertFoliageToActorsFailed", "Select static-mesh instances using Select or Lasso in Foliage Mode on an unlocked level."));
     }
     return FReply::Handled();
 }
@@ -2284,140 +1983,6 @@ bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
     HeightAccessor.Flush();
 
     return true;
-}
-
-bool FCryImporterModule::ConvertSelectedStaticMeshesToFoliage()
-{
-    if (!GEditor)
-    {
-        return false;
-    }
-
-    UWorld* World = GEditor->GetEditorSubsystem<UUnrealEditorSubsystem>()->GetEditorWorld();
-    if (!World)
-    {
-        return false;
-    }
-
-    USelection* Selection = GEditor->GetSelectedActors();
-    if (!Selection || Selection->Num() == 0)
-    {
-        return false;
-    }
-
-    TMap<UStaticMesh*, TArray<FTransform>> TransformsByMesh;
-    TArray<AActor*> ActorsToDelete;
-
-    for (FSelectionIterator It(*Selection); It; ++It)
-    {
-        AActor* Actor = Cast<AActor>(*It);
-        if (!Actor)
-        {
-            continue;
-        }
-
-        // Keep it conservative: only convert plain StaticMeshActors so we don't destroy complex actors unexpectedly.
-        AStaticMeshActor* StaticMeshActor = Cast<AStaticMeshActor>(Actor);
-        if (!StaticMeshActor)
-        {
-            continue;
-        }
-
-        UStaticMeshComponent* MeshComp = StaticMeshActor->GetStaticMeshComponent();
-        if (!MeshComp)
-        {
-            continue;
-        }
-
-        UStaticMesh* Mesh = MeshComp->GetStaticMesh();
-        if (!Mesh)
-        {
-            continue;
-        }
-
-        TransformsByMesh.FindOrAdd(Mesh).Add(MeshComp->GetComponentTransform());
-        ActorsToDelete.Add(StaticMeshActor);
-    }
-
-    if (TransformsByMesh.Num() == 0)
-    {
-        return false;
-    }
-
-    AInstancedFoliageActor* FoliageActor = AInstancedFoliageActor::GetInstancedFoliageActorForCurrentLevel(World, true);
-    if (!FoliageActor)
-    {
-        return false;
-    }
-
-    const FScopedTransaction Transaction(LOCTEXT("CryImporterConvertToFoliageTx", "CryImporter Convert To Foliage"));
-    World->Modify();
-    FoliageActor->Modify();
-
-    int32 TotalInstances = 0;
-
-    for (const TPair<UStaticMesh*, TArray<FTransform>>& Pair : TransformsByMesh)
-    {
-        UStaticMesh* Mesh = Pair.Key;
-        const TArray<FTransform>& Xforms = Pair.Value;
-        if (!Mesh || Xforms.Num() == 0)
-        {
-            continue;
-        }
-
-        UFoliageType* FoliageType = nullptr;
-        FFoliageInfo* FoliageInfo = FoliageActor->AddMesh(Mesh, &FoliageType);
-        if (!FoliageType)
-        {
-            FoliageType = FoliageActor->GetLocalFoliageTypeForSource(Mesh);
-        }
-
-        if (!FoliageType)
-        {
-            UE_LOG(LogTemp, Warning, TEXT("CryImporter: Failed to create foliage type for mesh '%s'."), *Mesh->GetPathName());
-            continue;
-        }
-
-        if (!FoliageInfo)
-        {
-            FoliageInfo = FoliageActor->FindOrAddMesh(FoliageType);
-        }
-
-        if (!FoliageInfo)
-        {
-            UE_LOG(LogTemp, Warning, TEXT("CryImporter: Failed to get foliage info for mesh '%s'."), *Mesh->GetPathName());
-            continue;
-        }
-
-        TArray<FFoliageInstance> Instances;
-        Instances.Reserve(Xforms.Num());
-
-        TArray<const FFoliageInstance*> InstancePtrs;
-        InstancePtrs.Reserve(Xforms.Num());
-
-        for (const FTransform& Xf : Xforms)
-        {
-            FFoliageInstance& NewInst = Instances.AddDefaulted_GetRef();
-            NewInst.SetInstanceWorldTransform(Xf);
-            InstancePtrs.Add(&NewInst);
-        }
-
-        FoliageInfo->AddInstances(FoliageType, InstancePtrs);
-        TotalInstances += InstancePtrs.Num();
-    }
-
-    for (AActor* Actor : ActorsToDelete)
-    {
-        if (IsValid(Actor))
-        {
-            World->EditorDestroyActor(Actor, true);
-        }
-    }
-
-    GEditor->SelectNone(false, true);
-
-    UE_LOG(LogTemp, Display, TEXT("CryImporter: Converted %d instance(s) into foliage."), TotalInstances);
-    return TotalInstances > 0;
 }
 
 bool FCryImporterModule::SnapSelectedActorsToLandscape()

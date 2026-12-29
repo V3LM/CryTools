@@ -3,10 +3,12 @@
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
 #include "Types/SlateEnums.h"
+#include "UObject/SoftObjectPath.h"
 
 class SDockTab;
 class FSpawnTabArgs;
 class FReply;
+class SWidget;
 
 class CRYIMPORTER_API FCryImporterModule : public IModuleInterface
 {
@@ -26,6 +28,10 @@ private:
     void OpenPluginWindow();
 
     TSharedRef<SDockTab> OnSpawnPluginTab(const FSpawnTabArgs& SpawnTabArgs);
+    TSharedRef<SWidget> BuildImportPanel();
+    TSharedRef<SWidget> BuildStaticMeshPanel();
+    TSharedRef<SWidget> BuildFoliagePanel();
+    TSharedRef<SWidget> BuildLandscapePanel();
 
     FReply HandleImportButtonClicked();
     FReply HandleImportVEGButtonClicked();
@@ -37,6 +43,7 @@ private:
     FReply HandleResetImportSaveRootPathClicked();
     FReply HandleLandscapeSmoothClicked();
     FReply HandleConvertSelectionToFoliageClicked();
+    FReply HandleConvertFoliageToActorsClicked();
     FReply HandleSnapSelectionToLandscapeClicked();
 
     void ImportButtonClicked();
@@ -67,6 +74,7 @@ private:
     bool ExportActorsToJson(const FString& FilePath);
     bool ApplyLandscapeSmooth(float SmoothStrength);
     bool ConvertSelectedStaticMeshesToFoliage();
+    bool ConvertSelectedFoliageToStaticMeshes();
     bool SnapSelectedActorsToLandscape();
     void OnLandscapeSmoothPreserveMeanChanged(ECheckBoxState InState);
     void OnLandscapeSmoothBilateralChanged(ECheckBoxState InState);
@@ -79,6 +87,8 @@ private:
     FString ImportSaveRootPath;
     FString LastGeometryImportError;
     FString LastLandscapeSmoothError;
+    FSoftObjectPath ConversionFoliageTypePath;
+    FText FoliageConversionError;
     float LandscapeSmoothStrength = 0.3f;
     bool bLandscapeSmoothPreserveMean = true;
     bool bLandscapeSmoothUseBilateral = true;
