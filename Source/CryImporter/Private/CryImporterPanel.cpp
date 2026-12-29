@@ -67,7 +67,7 @@ TSharedRef<SDockTab> FCryImporterModule::OnSpawnPluginTab(const FSpawnTabArgs& S
         Pages->AddSlot()
         [
             SNew(SScrollBox)
-            .ScrollWhenFocusChanges(EScrollWhenFocusChanges::IntoView)
+            .ScrollWhenFocusChanges(EScrollWhenFocusChanges::InstantScroll)
             + SScrollBox::Slot()
             .Padding(12.0f)
             [

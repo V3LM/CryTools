@@ -19,7 +19,7 @@ There is no separate plugin required for importer UI.
 
 ## Requirements
 
-- Target Unreal Engine versions are 5.5, 5.6, 5.7, 5.8 and 5.9. The upstream plugin was tested on 5.5. Build and validate the updated plugin with the engine version you use.
+- The updated Win64 package builds on Unreal Engine 5.6.1. The packaging script accepts UE 5.5 through 5.9. Build and validate the plugin with the engine version you use.
 - C++ Unreal project.
 - Existing Unreal static meshes under configured **Asset Search Root** for `.grp` / `.veg` placement import.
 - Imported Cry meshes should keep names close to original `.cgf` / `.cga` / `.bld` filenames so placement import can resolve them.
