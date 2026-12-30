@@ -1,5 +1,6 @@
 #include "CryImporterModule.h"
 
+#include "Algo/AllOf.h"
 #include "AssetToolsModule.h"
 #include "AssetImportTask.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -26,22 +27,34 @@
 #include "Misc/DefaultValueHelper.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/Guid.h"
 #include "Modules/ModuleManager.h"
 #include "Landscape.h"
 #include "LandscapeEdit.h"
 #include "LandscapeProxy.h"
+#include "LevelUtils.h"
+#include "Misc/ScopedSlowTask.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 6, 0)
+#include "LandscapeEditLayer.h"
+#endif
 #include "ScopedTransaction.h"
 #include "Subsystems/UnrealEditorSubsystem.h"
 #include "ToolMenus.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "XmlParser.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
+
 #define LOCTEXT_NAMESPACE "FCryImporterModule"
 
 namespace CryImporter
 {
     static const FName MainTabName(TEXT("CryImporter.MainTab"));
+    static const FName LandscapeSmoothingLayerName(TEXT("CryTools Smooth"));
     static constexpr bool bUseLegacyRotationFallback = false;
     // Pipeline helper: apply one global rotation to every spawned placement actor.
     static constexpr float GlobalYawOffsetDeg = 90.0f;
@@ -756,6 +769,174 @@ namespace CryImporter
         return ApplyGlobalGroupYawToRotation(Rotation);
     }
 
+    static FVector CalibratePlacementPosition(FVector Location, const FVector2D& Scale, const FVector2D& Offset)
+    {
+        // Keep the legacy XY offset as the origin of the placement scale.
+        Location.X += (Location.X - GlobalPlacementOffset.X) * (Scale.X - 1.0) + Offset.X;
+        Location.Y += (Location.Y - GlobalPlacementOffset.Y) * (Scale.Y - 1.0) + Offset.Y;
+        return Location;
+    }
+
+    static ALandscape* FindSelectedLandscape()
+    {
+        USelection* Selection = GEditor ? GEditor->GetSelectedActors() : nullptr;
+        if (!Selection)
+        {
+            return nullptr;
+        }
+
+        ALandscape* Landscape = nullptr;
+        for (FSelectionIterator It(*Selection); It; ++It)
+        {
+            ALandscapeProxy* Proxy = Cast<ALandscapeProxy>(*It);
+            ALandscape* Owner = IsValid(Proxy) ? Proxy->GetLandscapeActor() : nullptr;
+            if (!IsValid(Owner))
+            {
+                continue;
+            }
+            if (Landscape && Landscape != Owner)
+            {
+                return nullptr;
+            }
+            Landscape = Owner;
+        }
+        return Landscape;
+    }
+
+    static bool IsLandscapeSmoothingLayer(FName LayerName)
+    {
+        const FString Name = LayerName.ToString();
+        const FString Prefix = LandscapeSmoothingLayerName.ToString();
+        // Unreal appended a numeric suffix when older CryTools versions created repeated layers.
+        return Name.StartsWith(Prefix) && Algo::AllOf(FStringView(Name).RightChop(Prefix.Len()),
+            [](TCHAR Character) { return FChar::IsDigit(Character); });
+    }
+
+    static bool HasSeparateLayerHeightmaps(const ULandscapeInfo& Info, const FGuid& LayerGuid)
+    {
+        return LayerGuid.IsValid() && Algo::AllOf(Info.XYtoComponentMap, [&LayerGuid](const auto& Entry)
+        {
+            const ULandscapeComponent* Component = Entry.Value;
+            const UTexture2D* LayerHeightmap = Component->GetHeightmap(LayerGuid);
+            return LayerHeightmap && LayerHeightmap != Component->GetHeightmap();
+        });
+    }
+
+    struct FGRPLocalPlacement
+    {
+        FTransform Transform;
+        bool bHasPosition = false;
+    };
+
+    static FGRPLocalPlacement ReadGRPLocalPlacement(const FXmlNode& Node)
+    {
+        FVector CryPosition = FVector::ZeroVector;
+        const bool bHasPosition = ParseVector3Csv(Node.GetAttribute(TEXT("Pos")), CryPosition);
+        FVector CryAngles;
+        FRotator Rotation = FRotator::ZeroRotator;
+        if (ParseVector3Csv(Node.GetAttribute(TEXT("Angles")), CryAngles))
+        {
+            Rotation = bUseLegacyRotationFallback
+                ? ConvertCryAnglesLegacy(CryAngles) : ConvertCryAnglesToUERotator(CryAngles);
+        }
+
+        FVector CryScale;
+        const FVector Scale = ParseVector3Csv(Node.GetAttribute(TEXT("Scale")), CryScale)
+            ? ConvertCryScaleToUE(CryScale) : FVector::OneVector;
+        return {
+            FTransform(Rotation, bHasPosition ? ConvertCryPositionToUE(CryPosition) : FVector::ZeroVector, Scale),
+            bHasPosition
+        };
+    }
+
+    class FGRPTransformResolver
+    {
+    public:
+        explicit FGRPTransformResolver(const FXmlNode& Root)
+        {
+            IndexObjects(Root);
+        }
+
+        TOptional<FTransform> Resolve(const FXmlNode& Object)
+        {
+            return Resolve(Object, ReadGRPLocalPlacement(Object).Transform);
+        }
+
+        TOptional<FTransform> Resolve(const FXmlNode& Object, const FTransform& Local)
+        {
+            if (const FTransform* Cached = WorldTransforms.Find(&Object))
+            {
+                return *Cached;
+            }
+
+            if (ActiveObjects.Contains(&Object))
+            {
+                return {};
+            }
+            ActiveObjects.Add(&Object);
+            ON_SCOPE_EXIT { ActiveObjects.Remove(&Object); };
+
+            FTransform World;
+            const FString ParentId = Object.GetAttribute(TEXT("Parent"));
+            if (ParentId.IsEmpty())
+            {
+                World = FTransform(
+                    GlobalYaw * Local.GetRotation(),
+                    GlobalYaw.RotateVector(Local.GetLocation()) + FVector(GRPGlobalXYOffset.X, GRPGlobalXYOffset.Y, GRPGlobalZOffset),
+                    Local.GetScale3D());
+            }
+            else
+            {
+                const FXmlNode* ParentNode = ObjectsById.FindRef(ParentId);
+                if (!ParentNode)
+                {
+                    return {};
+                }
+                const TOptional<FTransform> Parent = Resolve(*ParentNode);
+                if (!Parent.IsSet())
+                {
+                    return {};
+                }
+                World = FTransform(
+                    Parent->GetRotation() * Local.GetRotation(),
+                    Parent->TransformPosition(Local.GetLocation()),
+                    Parent->GetScale3D() * Local.GetScale3D());
+            }
+
+            WorldTransforms.Add(&Object, World);
+            return World;
+        }
+
+    private:
+        void IndexObjects(const FXmlNode& Node)
+        {
+            if (Node.GetTag() == TEXT("Object"))
+            {
+                const FString Id = Node.GetAttribute(TEXT("Id"));
+                if (!Id.IsEmpty())
+                {
+                    if (const FXmlNode** Existing = ObjectsById.Find(Id))
+                    {
+                        *Existing = nullptr; // Reject parent references to an ambiguous ID.
+                    }
+                    else
+                    {
+                        ObjectsById.Add(Id, &Node);
+                    }
+                }
+            }
+            for (const FXmlNode* Child : Node.GetChildrenNodes())
+            {
+                IndexObjects(*Child);
+            }
+        }
+
+        const FQuat GlobalYaw{FVector::UpVector, FMath::DegreesToRadians(GlobalYawOffsetDeg)};
+        TMap<FString, const FXmlNode*> ObjectsById;
+        TMap<const FXmlNode*, FTransform> WorldTransforms;
+        TSet<const FXmlNode*> ActiveObjects;
+    };
+
     static TSharedPtr<FJsonObject> MakeVectorObject(const FVector& Vector)
     {
         TSharedPtr<FJsonObject> Json = MakeShared<FJsonObject>();
@@ -1172,6 +1353,57 @@ if __name__ == "__main__":
     }
 }
 
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCryToolsGRPParentTransformTest, "CryTools.Import.GRP.ParentTransforms",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCryToolsGRPParentTransformTest::RunTest(const FString& Parameters)
+{
+    const FXmlFile Xml(
+        TEXT("<Objects>")
+        TEXT("<Object Type=\"Brush\" Id=\"child\" Parent=\"group\" Pos=\"1,2,3\" Scale=\"1,2,3\"/>")
+        TEXT("<Object Type=\"Group\" Id=\"group\" Pos=\"100,200,30\" Scale=\"2,2,2\"/>")
+        TEXT("<Object Type=\"Brush\" Id=\"at-pivot\" Parent=\"group\"/>")
+        TEXT("<Object Type=\"Brush\" Id=\"lost\" Parent=\"missing\"/>")
+        TEXT("<Object Type=\"Group\" Id=\"cycle-a\" Parent=\"cycle-b\"/>")
+        TEXT("<Object Type=\"Group\" Id=\"cycle-b\" Parent=\"cycle-a\"/>")
+        TEXT("</Objects>"),
+        EConstructMethod::ConstructFromBuffer);
+    if (!TestTrue(TEXT("The GRP fixture parses"), Xml.IsValid()))
+    {
+        return false;
+    }
+
+    const FXmlNode& Root = *Xml.GetRootNode();
+    const TArray<FXmlNode*>& Objects = Root.GetChildrenNodes();
+    CryImporter::FGRPTransformResolver Resolver(Root);
+    const TOptional<FTransform> Child = Resolver.Resolve(*Objects[0]);
+    const TOptional<FTransform> AtPivot = Resolver.Resolve(*Objects[2]);
+    if (TestTrue(TEXT("A child resolves through a later group without a mesh"), Child.IsSet()))
+    {
+        TestTrue(TEXT("The group contributes its position and inherited scale"),
+            Child->GetLocation().Equals(FVector(19014.0, 9634.0, -9248.0), 0.01));
+        TestTrue(TEXT("The child retains its per-axis scale"),
+            Child->GetScale3D().Equals(FVector(2.0, 4.0, 6.0), 0.001));
+    }
+    if (TestTrue(TEXT("A child without Pos resolves from its parent"), AtPivot.IsSet()))
+    {
+        TestTrue(TEXT("Omitted Pos places the child at the group pivot"),
+            AtPivot->GetLocation().Equals(FVector(18614.0, 9434.0, -9848.0), 0.01));
+    }
+    TestFalse(TEXT("A missing parent is rejected"), Resolver.Resolve(*Objects[3]).IsSet());
+    TestFalse(TEXT("A cyclic hierarchy is rejected"), Resolver.Resolve(*Objects[4]).IsSet());
+
+    const FVector Point(18614.0, 9434.0, -9848.0);
+    TestEqual(TEXT("Default calibration preserves the placement"),
+        CryImporter::CalibratePlacementPosition(Point, FVector2D(1.0, 1.0), FVector2D::ZeroVector), Point);
+    TestTrue(TEXT("Calibration changes only XY around the configured origin"),
+        CryImporter::CalibratePlacementPosition(Point, FVector2D(0.5, 0.25), FVector2D(100.0, -500.0))
+            .Equals(FVector(8714.0, 1434.0, -9848.0), 0.001));
+    return true;
+}
+#endif
+
 void FCryImporterModule::StartupModule()
 {
     AssetSearchRootPath = CryImporter::SanitizeAssetSearchRootPath(AssetSearchRootPath);
@@ -1291,6 +1523,130 @@ FReply FCryImporterModule::HandleResetAssetSearchPathClicked()
     return FReply::Handled();
 }
 
+FReply FCryImporterModule::HandleFitPlacementToLandscapeClicked()
+{
+    FText Error;
+    if (!FitPlacementToLandscape(CryImporter::FindSelectedLandscape(), Error))
+    {
+        FMessageDialog::Open(EAppMsgType::Ok, Error);
+    }
+    return FReply::Handled();
+}
+
+bool FCryImporterModule::FitPlacementToLandscape(ALandscape* Landscape, FText& OutError)
+{
+    if (!FMath::IsFinite(CryTerrainSizeMeters.X) || !FMath::IsFinite(CryTerrainSizeMeters.Y) ||
+        CryTerrainSizeMeters.X <= 0.0 || CryTerrainSizeMeters.Y <= 0.0)
+    {
+        OutError = LOCTEXT("PlacementFitNeedsSourceSize", "Enter both original CryEngine terrain dimensions in metres.");
+        return false;
+    }
+
+    const ULandscapeInfo* Info = Landscape ? Landscape->GetLandscapeInfo() : nullptr;
+    FIntRect Extent;
+    if (!Info || !Info->GetLandscapeExtent(Extent) || Extent.Width() <= 0 || Extent.Height() <= 0 ||
+        (Landscape->GetWorld()->IsPartitionedWorld() && Info->GetCompleteLandscapeExtent() != Extent))
+    {
+        OutError = LOCTEXT("PlacementFitNeedsLandscape", "Select one fully loaded Landscape.");
+        return false;
+    }
+
+    const FTransform TerrainToWorld = Landscape->LandscapeActorToWorld();
+    const FVector TerrainScale = TerrainToWorld.GetScale3D();
+    if (!TerrainToWorld.GetRotation().IsIdentity() || TerrainScale.X <= 0.0 || TerrainScale.Y <= 0.0)
+    {
+        OutError = LOCTEXT("PlacementFitNeedsAlignedLandscape",
+            "Automatic fitting requires an unrotated Landscape with positive X and Y scale.");
+        return false;
+    }
+
+    const FVector OriginWorld = TerrainToWorld.TransformPosition(FVector(Extent.Min.X, Extent.Min.Y, 0.0));
+
+    // The existing mirror and yaw map Cry Y to Unreal X, and Cry X to Unreal Y.
+    PlacementScaleXY.X = (Extent.Width() * TerrainScale.X) / (CryTerrainSizeMeters.Y * 100.0);
+    PlacementScaleXY.Y = (Extent.Height() * TerrainScale.Y) / (CryTerrainSizeMeters.X * 100.0);
+    PlacementOffsetXY = FVector2D(
+        OriginWorld.X - CryImporter::GlobalPlacementOffset.X,
+        OriginWorld.Y - CryImporter::GlobalPlacementOffset.Y);
+    PlacementCalibrationWorld = Landscape->GetWorld();
+    PlacementLandscape = Landscape;
+    UE_LOG(LogTemp, Display, TEXT("CryImporter: Landscape fit '%s': source size %s m; origin (%.2f, %.2f) cm; target size (%.2f, %.2f) m; XY scale %s."),
+        *Landscape->GetPathName(), *CryTerrainSizeMeters.ToString(), OriginWorld.X, OriginWorld.Y,
+        Extent.Width() * TerrainScale.X / 100.0, Extent.Height() * TerrainScale.Y / 100.0, *PlacementScaleXY.ToString());
+    return true;
+}
+
+FReply FCryImporterModule::HandleResetPlacementCalibrationClicked()
+{
+    PlacementScaleXY = FVector2D(1.0, 1.0);
+    PlacementOffsetXY = FVector2D::ZeroVector;
+    PlacementCalibrationWorld.Reset();
+    PlacementLandscape.Reset();
+    return FReply::Handled();
+}
+
+void FCryImporterModule::SetManualPlacementValue(double& Value, double NewValue)
+{
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+    if (PlacementCalibrationWorld.Get() != World)
+    {
+        HandleResetPlacementCalibrationClicked();
+    }
+    Value = NewValue;
+    PlacementCalibrationWorld = World;
+    PlacementLandscape.Reset();
+}
+
+FText FCryImporterModule::GetPlacementCalibrationStatus() const
+{
+    const UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+    if (World && PlacementCalibrationWorld.Get() == World)
+    {
+        if (const ALandscape* Landscape = PlacementLandscape.Get())
+        {
+            return FText::Format(LOCTEXT("PlacementFittedStatus", "Fit on import: {0}"),
+                FText::FromString(Landscape->GetActorLabel()));
+        }
+        return LOCTEXT("PlacementManualStatus", "Manual placement is active for this level.");
+    }
+    return LOCTEXT("PlacementUncalibratedStatus", "No placement calibration for this level.");
+}
+
+bool FCryImporterModule::PreparePlacementImport(UWorld& World)
+{
+    if (PlacementCalibrationWorld.Get() != &World || PlacementLandscape.IsStale())
+    {
+        HandleResetPlacementCalibrationClicked();
+    }
+
+    ALandscape* Landscape = PlacementLandscape.Get();
+    if (!Landscape && !PlacementCalibrationWorld.IsValid() && CryTerrainSizeMeters.X > 0.0 && CryTerrainSizeMeters.Y > 0.0)
+    {
+        Landscape = CryImporter::FindSelectedLandscape();
+    }
+    if (Landscape)
+    {
+        FText Error;
+        if (!FitPlacementToLandscape(Landscape, Error))
+        {
+            FMessageDialog::Open(EAppMsgType::Ok, Error);
+            return false;
+        }
+    }
+    else if (!PlacementCalibrationWorld.IsValid() && TActorIterator<ALandscape>(&World))
+    {
+        if (FMessageDialog::Open(EAppMsgType::YesNo, EAppReturnType::No, LOCTEXT("ConfirmLegacyPlacement",
+            "This level has a Landscape but placement is not calibrated. To align the import, choose No, select the Landscape, and set the original CryEngine terrain size under Placement Calibration. Import using the legacy offsets anyway?")) != EAppReturnType::Yes)
+        {
+            return false;
+        }
+    }
+    UE_LOG(LogTemp, Display, TEXT("CryImporter: Importing into '%s' with %s XY placement; scale %s, extra offset %s cm."),
+        *World.GetPathName(), Landscape ? TEXT("Landscape-fitted") : (PlacementCalibrationWorld.IsValid() ? TEXT("manual") : TEXT("legacy")),
+        *PlacementScaleXY.ToString(), *PlacementOffsetXY.ToString());
+    return true;
+}
+
 FReply FCryImporterModule::HandleResetGameTexturesRootPathClicked()
 {
     GameTexturesRootPath = TEXT("");
@@ -1310,11 +1666,7 @@ FReply FCryImporterModule::HandleLandscapeSmoothClicked()
         const FText ReasonText = LastLandscapeSmoothError.IsEmpty()
             ? LOCTEXT("LandscapeSmoothFailedReasonFallback", "Landscape Auto Smooth failed.")
             : FText::FromString(LastLandscapeSmoothError);
-        FMessageDialog::Open(
-            EAppMsgType::Ok,
-            FText::Format(
-                LOCTEXT("LandscapeSmoothFailedMessage", "{0}\n\nTip: If your Landscape uses Edit Layers, disable Edit Layers for this tool."),
-                ReasonText));
+        FMessageDialog::Open(EAppMsgType::Ok, ReasonText);
     }
     return FReply::Handled();
 }
@@ -1782,83 +2134,65 @@ void FCryImporterModule::ImportCryAnimationFile(const FString& FilePath)
 
 bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
 {
-    if (!GEditor)
+    LastLandscapeSmoothError.Reset();
+    if (!GEditor || GEditor->PlayWorld)
     {
-        LastLandscapeSmoothError = TEXT("GEditor is not available.");
+        LastLandscapeSmoothError = TEXT("Landscape smoothing is available in the editor outside Play In Editor.");
         return false;
     }
 
-    LastLandscapeSmoothError.Reset();
-    ULandscapeInfo* LandscapeInfo = nullptr;
-    ALandscapeProxy* TargetLandscape = nullptr;
-    bool bHasAnySelection = false;
-    int32 SelectedLandscapeCount = 0;
-
-    if (USelection* SelectedActors = GEditor->GetSelectedActors())
+    ALandscape* Landscape = CryImporter::FindSelectedLandscape();
+    ULandscapeInfo* LandscapeInfo = Landscape ? Landscape->GetLandscapeInfo() : nullptr;
+    if (!IsValid(LandscapeInfo))
     {
-        for (FSelectionIterator It(*SelectedActors); It; ++It)
+        LastLandscapeSmoothError = TEXT("Select a single Landscape with loaded components.");
+        return false;
+    }
+
+    if (FLevelUtils::IsLevelLocked(Landscape->GetLevel()))
+    {
+        LastLandscapeSmoothError = TEXT("Unlock the Landscape's level before smoothing it.");
+        return false;
+    }
+
+    FIntRect Extent;
+    if (!LandscapeInfo->GetLandscapeExtent(Extent) || Extent.Width() <= 0 || Extent.Height() <= 0)
+    {
+        LastLandscapeSmoothError = TEXT("Failed to get the loaded Landscape extent.");
+        return false;
+    }
+
+    if (Landscape->GetWorld()->IsPartitionedWorld() && LandscapeInfo->GetCompleteLandscapeExtent() != Extent)
+    {
+        LastLandscapeSmoothError = TEXT("Load the entire Landscape in World Partition before smoothing.");
+        return false;
+    }
+
+    const int32 ComponentSize = LandscapeInfo->ComponentSizeQuads;
+    if (ComponentSize <= 0 || Extent.Width() % ComponentSize != 0 || Extent.Height() % ComponentSize != 0 ||
+        static_cast<int64>(Extent.Width() / ComponentSize) * (Extent.Height() / ComponentSize) != LandscapeInfo->XYtoComponentMap.Num())
+    {
+        LastLandscapeSmoothError = TEXT("Smoothing requires a fully loaded rectangular Landscape with no missing components.");
+        return false;
+    }
+
+    for (const auto& Entry : LandscapeInfo->XYtoComponentMap)
+    {
+        ULandscapeComponent* Component = Entry.Value;
+        ALandscapeProxy* Proxy = IsValid(Component) ? Component->GetLandscapeProxy() : nullptr;
+        if (!IsValid(Proxy) || !Component->GetHeightmap() || FLevelUtils::IsLevelLocked(Proxy->GetLevel()))
         {
-            bHasAnySelection = true;
-            if (ALandscapeProxy* LandscapeProxy = Cast<ALandscapeProxy>(*It))
-            {
-                if (!IsValid(LandscapeProxy))
-                {
-                    continue;
-                }
-
-                if (LandscapeProxy->GetLandscapeActor() == nullptr || LandscapeProxy->LandscapeComponents.Num() == 0)
-                {
-                    continue;
-                }
-
-                ULandscapeInfo* CandidateInfo = LandscapeProxy->GetLandscapeInfo();
-                if (IsValid(CandidateInfo))
-                {
-                    ++SelectedLandscapeCount;
-                    TargetLandscape = LandscapeProxy;
-                    LandscapeInfo = CandidateInfo;
-                }
-            }
+            LastLandscapeSmoothError = TEXT("All Landscape components must have heightmaps and be in unlocked levels.");
+            return false;
         }
     }
 
-    if (SelectedLandscapeCount != 1)
-    {
-        LastLandscapeSmoothError = TEXT("Select exactly one Landscape actor.");
-        return false;
-    }
-
-    if (!bHasAnySelection || !IsValid(TargetLandscape) || !IsValid(LandscapeInfo))
-    {
-        LastLandscapeSmoothError = TEXT("Landscape selection is invalid.");
-        return false;
-    }
-
-    // Edit Layers: our simple heightmap accessor path does not apply cleanly.
-    if (TargetLandscape->HasLayersContent() || TargetLandscape->CanHaveLayersContent())
-    {
-        LastLandscapeSmoothError = TEXT("Landscape Edit Layers are enabled. Disable Edit Layers (Layers) on the Landscape to use this tool.");
-        return false;
-    }
-
-    int32 MinX = 0;
-    int32 MinY = 0;
-    int32 MaxX = 0;
-    int32 MaxY = 0;
-    if (!LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
-    {
-        LastLandscapeSmoothError = TEXT("Failed to get Landscape extent.");
-        return false;
-    }
-
-    const int32 Width = MaxX - MinX + 1;
-    const int32 Height = MaxY - MinY + 1;
-    if (Width <= 1 || Height <= 1)
-    {
-        LastLandscapeSmoothError = TEXT("Landscape extent is too small.");
-        return false;
-    }
-
+    const int32 MinX = Extent.Min.X;
+    const int32 MinY = Extent.Min.Y;
+    const int32 MaxX = Extent.Max.X;
+    const int32 MaxY = Extent.Max.Y;
+    const int32 Width = Extent.Width() + 1;
+    const int32 Height = Extent.Height() + 1;
     const int64 NumSamples64 = static_cast<int64>(Width) * static_cast<int64>(Height);
     if (NumSamples64 <= 0 || NumSamples64 > TNumericLimits<int32>::Max())
     {
@@ -1873,28 +2207,66 @@ bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
         return true;
     }
 
-    const int32 KernelRadius = 4;
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+    const bool bUseEditLayer = Landscape->CanHaveLayersContent();
+#else
+    constexpr bool bUseEditLayer = true;
+#endif
+    if (bUseEditLayer && !Landscape->IsUpToDate())
+    {
+        FScopedSlowTask UpdateProgress(1.0f, LOCTEXT("RefreshBeforeSmoothing", "Updating Landscape Edit Layers"));
+        UpdateProgress.MakeDialogDelayed(0.5f);
+        UpdateProgress.EnterProgressFrame();
+        Landscape->ForceUpdateLayersContent();
+        if (!Landscape->IsUpToDate())
+        {
+            Landscape->ForceLayersFullUpdate();
+        }
+        if (!Landscape->IsUpToDate())
+        {
+            LastLandscapeSmoothError = TEXT("Unreal could not finish updating this Landscape. Check that all of its components are loaded and use the desktop rendering preview.");
+            return false;
+        }
+    }
+
+    const int32 KernelRadius = FMath::Clamp(LandscapeSmoothRadius, 1, 12);
+    const int32 KernelDiameter = 2 * KernelRadius + 1;
     const float RangeSigma = FMath::Max(1.0f, LandscapeSmoothRangeSigma);
     const float TwoRangeSigmaSqInv = 1.0f / (2.0f * RangeSigma * RangeSigma);
     const float SpatialSigma = FMath::Max(1.0f, static_cast<float>(KernelRadius) * 0.75f);
     const float TwoSpatialSigmaSqInv = 1.0f / (2.0f * SpatialSigma * SpatialSigma);
 
-    FScopedTransaction Transaction(LOCTEXT("CryImporterLandscapeAutoSmooth", "CryImporter Landscape Auto Smooth"));
-    LandscapeInfo->Modify();
-
-    FHeightmapAccessor<false> HeightAccessor(LandscapeInfo);
+    TArray<double> RangeWeights;
+    TArray<double> SpatialWeights;
+    if (bLandscapeSmoothUseBilateral)
+    {
+        RangeWeights.SetNumUninitialized(static_cast<int32>(LandscapeDataAccess::MaxValue) + 1);
+        for (int32 Index = 0; Index < RangeWeights.Num(); ++Index)
+        {
+            const double Difference = Index;
+            RangeWeights[Index] = FMath::Exp(-Difference * Difference * TwoRangeSigmaSqInv);
+        }
+        SpatialWeights.SetNumUninitialized(KernelDiameter * KernelDiameter);
+        for (int32 Y = -KernelRadius; Y <= KernelRadius; ++Y)
+        {
+            for (int32 X = -KernelRadius; X <= KernelRadius; ++X)
+            {
+                SpatialWeights[(Y + KernelRadius) * KernelDiameter + X + KernelRadius] =
+                    FMath::Exp(-static_cast<double>(X * X + Y * Y) * TwoSpatialSigmaSqInv);
+            }
+        }
+    }
 
     TArray<uint16> SourceData;
-    SourceData.SetNumUninitialized(NumSamples);
-    HeightAccessor.GetDataFast(MinX, MinY, MaxX, MaxY, SourceData.GetData());
+    SourceData.Init(static_cast<uint16>(LandscapeDataAccess::MidValue), NumSamples);
+    {
+        // An explicit invalid GUID reads the composed heightmap even when Sculpt has an active layer.
+        FLandscapeEditDataInterface ComposedHeightmap(LandscapeInfo, FGuid());
+        ComposedHeightmap.GetHeightDataFast(MinX, MinY, MaxX, MaxY, SourceData.GetData(), 0);
+    }
 
     TArray<uint16> SmoothedData;
-    SmoothedData.SetNumUninitialized(SourceData.Num());
-    if (SmoothedData.Num() != NumSamples)
-    {
-        LastLandscapeSmoothError = TEXT("Failed to allocate height buffers.");
-        return false;
-    }
+    SmoothedData.SetNumUninitialized(NumSamples);
 
     int64 SumBefore = 0;
     for (uint16 V : SourceData)
@@ -1902,8 +2274,16 @@ bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
         SumBefore += static_cast<int64>(V);
     }
 
+    FScopedSlowTask Progress(static_cast<float>(Height), LOCTEXT("LandscapeSmoothingProgress", "Smoothing Landscape"));
+    Progress.MakeDialogDelayed(0.5f, true);
     for (int32 Y = MinY; Y <= MaxY; ++Y)
     {
+        Progress.EnterProgressFrame();
+        if (Progress.ShouldCancel())
+        {
+            return true;
+        }
+
         const int32 SampleYMin = FMath::Max(MinY, Y - KernelRadius);
         const int32 SampleYMax = FMath::Min(MaxY, Y + KernelRadius);
 
@@ -1918,7 +2298,7 @@ bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
             double WeightTotal = 0.0;
 
             const int32 CenterIndex = (Y - MinY) * Width + (X - MinX);
-            const double CenterH = static_cast<double>(SourceData[CenterIndex]);
+            const int32 CenterH = SourceData[CenterIndex];
 
             for (int32 SampleY = SampleYMin; SampleY <= SampleYMax; ++SampleY)
             {
@@ -1931,12 +2311,9 @@ bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
 
                     if (bLandscapeSmoothUseBilateral)
                     {
-                        const double Dh = static_cast<double>(SampleH16) - CenterH;
-                        const double RangeW = FMath::Exp(-Dh * Dh * TwoRangeSigmaSqInv);
-                        const int32 Dx = SampleX - X;
-                        const int32 Dy = SampleY - Y;
-                        const double SpatialW = FMath::Exp(-(static_cast<double>(Dx * Dx + Dy * Dy)) * TwoSpatialSigmaSqInv);
-                        const double W = RangeW * SpatialW;
+                        const int32 Difference = FMath::Abs(static_cast<int32>(SampleH16) - CenterH);
+                        const int32 WeightIndex = (SampleY - Y + KernelRadius) * KernelDiameter + SampleX - X + KernelRadius;
+                        const double W = RangeWeights[Difference] * SpatialWeights[WeightIndex];
                         WeightTotal += W;
                         WeightedSum += W * static_cast<double>(SampleH16);
                     }
@@ -1979,8 +2356,135 @@ bool FCryImporterModule::ApplyLandscapeSmooth(float SmoothStrength)
         }
     }
 
-    HeightAccessor.SetData(MinX, MinY, MaxX, MaxY, SmoothedData.GetData());
-    HeightAccessor.Flush();
+    int32 ChangedSamples = 0;
+    int32 MaxSampleDelta = 0;
+    for (int32 Index = 0; Index < NumSamples; ++Index)
+    {
+        const int32 Delta = FMath::Abs(static_cast<int32>(SmoothedData[Index]) - SourceData[Index]);
+        ChangedSamples += Delta != 0;
+        MaxSampleDelta = FMath::Max(MaxSampleDelta, Delta);
+    }
+    if (ChangedSamples == 0)
+    {
+        UE_LOG(LogTemp, Display, TEXT("CryImporter: Landscape smooth '%s': no heights changed at strength %.2f and radius %d."),
+            *Landscape->GetPathName(), Strength, KernelRadius);
+        return true;
+    }
+
+    FGuid TargetLayer;
+    if (bUseEditLayer)
+    {
+        bool bCanReuseTopLayer = false;
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+        const int32 TopLayerIndex = Landscape->GetLayerCount() - 1;
+        if (const FLandscapeLayer* TopLayer = Landscape->GetLayerConst(TopLayerIndex);
+            TopLayer && CryImporter::IsLandscapeSmoothingLayer(TopLayer->Name))
+        {
+            TargetLayer = TopLayer->Guid;
+            bCanReuseTopLayer = TopLayer->bVisible && !TopLayer->bLocked &&
+                TopLayer->BlendMode == ELandscapeBlendMode::LSBM_AdditiveBlend && TopLayer->HeightmapAlpha == 1.0f;
+        }
+#else
+        const TArray<const ULandscapeEditLayerBase*> Layers = Landscape->GetEditLayersConst();
+        const int32 TopLayerIndex = Layers.Num() - 1;
+        if (const ULandscapeEditLayerBase* TopLayer = Layers.IsEmpty() ? nullptr : Layers.Last();
+            TopLayer && CryImporter::IsLandscapeSmoothingLayer(TopLayer->GetName()))
+        {
+            TargetLayer = TopLayer->GetGuid();
+            bCanReuseTopLayer = TopLayer->IsVisible() && !TopLayer->IsLocked() &&
+                TopLayer->GetBlendMode() == ELandscapeBlendMode::LSBM_AdditiveBlend &&
+                TopLayer->GetAlphaForTargetType(ELandscapeToolTargetType::Heightmap) == 1.0f;
+        }
+#endif
+        TArray<uint16> PreviousLayerHeights;
+        if (TargetLayer.IsValid())
+        {
+            if (!bCanReuseTopLayer || !Landscape->GetBrushesForLayer(TopLayerIndex).IsEmpty())
+            {
+                LastLandscapeSmoothError = TEXT("The top CryTools Smooth layer must be visible, unlocked, additive, and have height alpha 1 with no brushes.");
+                return false;
+            }
+            if (!CryImporter::HasSeparateLayerHeightmaps(*LandscapeInfo, TargetLayer))
+            {
+                LastLandscapeSmoothError = TEXT("Could not access the existing smoothing layer's heightmaps.");
+                return false;
+            }
+            PreviousLayerHeights.SetNumUninitialized(NumSamples);
+            FLandscapeEditDataInterface LayerHeightmap(LandscapeInfo, TargetLayer);
+            LayerHeightmap.GetHeightDataFast(MinX, MinY, MaxX, MaxY, PreviousLayerHeights.GetData(), 0);
+        }
+        else if (Landscape->IsMaxLayersReached())
+        {
+            LastLandscapeSmoothError = TEXT("Move an existing CryTools Smooth layer to the top of the stack, or free one slot to add it.");
+            return false;
+        }
+
+        constexpr int32 NeutralHeight = static_cast<int32>(LandscapeDataAccess::MidValue);
+        for (int32 Index = 0; Index < NumSamples; ++Index)
+        {
+            // The composite already includes the previous pass, so store only the additional correction.
+            const int32 PreviousHeight = PreviousLayerHeights.IsEmpty() ? NeutralHeight : PreviousLayerHeights[Index];
+            const int32 DeltaHeight = PreviousHeight + static_cast<int32>(SmoothedData[Index]) - SourceData[Index];
+            if (DeltaHeight < 0 || DeltaHeight > static_cast<int32>(LandscapeDataAccess::MaxValue))
+            {
+                LastLandscapeSmoothError = TEXT("Smoothing exceeds the range of an additive Edit Layer. Try a lower strength.");
+                return false;
+            }
+            SmoothedData[Index] = static_cast<uint16>(DeltaHeight);
+        }
+
+    }
+
+    FScopedTransaction Transaction(LOCTEXT("CryImporterLandscapeAutoSmooth", "CryTools Smooth Landscape"));
+    const bool bReuseLayer = TargetLayer.IsValid();
+    if (bUseEditLayer && !bReuseLayer)
+    {
+        const int32 LayerIndex = Landscape->CreateLayer(CryImporter::LandscapeSmoothingLayerName);
+        if (LayerIndex == INDEX_NONE)
+        {
+            LastLandscapeSmoothError = TEXT("Could not create a smoothing Edit Layer.");
+            Transaction.Cancel();
+            return false;
+        }
+
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+        if (const FLandscapeLayer* Layer = Landscape->GetLayerConst(LayerIndex))
+        {
+            TargetLayer = Layer->Guid;
+        }
+#else
+        if (const ULandscapeEditLayerBase* Layer = Landscape->GetEditLayerConst(LayerIndex))
+        {
+            TargetLayer = Layer->GetGuid();
+        }
+#endif
+        // GetHeightmap can return the combined heightmap if the requested layer has no texture.
+        if (!CryImporter::HasSeparateLayerHeightmaps(*LandscapeInfo, TargetLayer))
+        {
+            Landscape->DeleteLayer(LayerIndex);
+            LastLandscapeSmoothError = TEXT("Could not access the smoothing Edit Layer.");
+            Transaction.Cancel();
+            return false;
+        }
+    }
+
+    Landscape->Modify();
+    LandscapeInfo->Modify();
+    {
+        FScopedSetLandscapeEditingLayer EditLayer(Landscape, TargetLayer);
+        FHeightmapAccessor<false> HeightAccessor(LandscapeInfo);
+        HeightAccessor.SetData(MinX, MinY, MaxX, MaxY, SmoothedData.GetData());
+        HeightAccessor.Flush();
+    }
+    if (bUseEditLayer)
+    {
+        Landscape->RequestLayersContentUpdateForceAll(ELandscapeLayerUpdateMode::Update_Heightmap_All, true);
+        Landscape->ForceUpdateLayersContent();
+    }
+    const double MaxHeightDeltaCm = MaxSampleDelta * LANDSCAPE_ZSCALE * FMath::Abs(Landscape->GetActorScale3D().Z);
+    UE_LOG(LogTemp, Display, TEXT("CryImporter: Landscape smooth '%s': %d/%d heights changed, max %.2f cm; strength %.2f, radius %d (%s)."),
+        *Landscape->GetPathName(), ChangedSamples, NumSamples, MaxHeightDeltaCm, Strength, KernelRadius,
+        bReuseLayer ? TEXT("reused Edit Layer") : (bUseEditLayer ? TEXT("new Edit Layer") : TEXT("direct heightmap")));
 
     return true;
 }
@@ -2233,15 +2737,18 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
         return;
     }
 
+    if (!PreparePlacementImport(*World))
+    {
+        return;
+    }
+
     const FScopedTransaction Transaction(LOCTEXT("CryImportTransaction", "Import CryEngine GRP"));
     World->Modify();
-
-    const FVector LandscapeCenterOffset = FVector::ZeroVector;
 
     TMap<FString, UStaticMesh*> MeshByPathKey;
     TMultiMap<FString, UStaticMesh*> MeshByShortName;
     TMap<FString, FVector> LastKnownLocationByLayer;
-    TMap<FString, FTransform> WorldTransformByObjectId;
+    CryImporter::FGRPTransformResolver TransformResolver(*RootNode);
     const FQuat GlobalYawQuat(FVector::UpVector, FMath::DegreesToRadians(CryImporter::GlobalYawOffsetDeg));
     int32 DebugLoggedTransforms = 0;
     int32 DebugLoggedUnresolved = 0;
@@ -2339,9 +2846,6 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                     ++EntityWithoutModelPathCount;
                 }
             }
-            const FString PosString = Node->GetAttribute(TEXT("Pos"));
-            const FString AnglesString = Node->GetAttribute(TEXT("Angles"));
-            const FString ScaleString = Node->GetAttribute(TEXT("Scale"));
             const FString MaterialString = Node->GetAttribute(TEXT("Material"));
             const FString LayerName = Node->GetAttribute(TEXT("Layer"));
             const FString ObjectId = Node->GetAttribute(TEXT("Id"));
@@ -2400,92 +2904,43 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                 if (SelectedMesh)
                 {
                     ++ResolvedMeshCount;
-                    FVector CryPos = FVector::ZeroVector;
-                    const bool bHasExplicitPos = CryImporter::ParseVector3Csv(PosString, CryPos);
-                    const FVector LocalPosition = bHasExplicitPos
-                        ? CryImporter::ConvertCryPositionToUE(CryPos)
-                        : FVector::ZeroVector;
-
-                    FVector CryAngles = FVector::ZeroVector;
-                    const bool bHasAngles = CryImporter::ParseVector3Csv(AnglesString, CryAngles);
-                    FRotator LocalRotation = FRotator::ZeroRotator;
-                    if (bHasAngles)
+                    const CryImporter::FGRPLocalPlacement Local = CryImporter::ReadGRPLocalPlacement(*Node);
+                    FTransform WorldPlacement;
+                    if (Local.bHasPosition || !ParentId.IsEmpty())
                     {
-                        LocalRotation = CryImporter::ConvertCryAnglesToUERotator(CryAngles);
-                        if (CryImporter::bUseLegacyRotationFallback)
-                        {
-                            LocalRotation = CryImporter::ConvertCryAnglesLegacy(CryAngles);
-                        }
-                    }
-
-                    FVector LocalScale3D(1.0f, 1.0f, 1.0f);
-                    FVector CryScale = FVector::ZeroVector;
-                    if (CryImporter::ParseVector3Csv(ScaleString, CryScale))
-                    {
-                        LocalScale3D = CryImporter::ConvertCryScaleToUE(CryScale);
-                    }
-
-                    const FTransform* ParentWorldTransform = (!ParentId.IsEmpty())
-                        ? WorldTransformByObjectId.Find(ParentId)
-                        : nullptr;
-
-                    FVector Location = FVector::ZeroVector;
-                    FQuat WorldRotationQuat = FQuat::Identity;
-                    FVector Scale3D(1.0f, 1.0f, 1.0f);
-
-                    if (ParentWorldTransform)
-                    {
-                        if (bHasExplicitPos)
-                        {
-                            Location = ParentWorldTransform->TransformPosition(LocalPosition);
-                        }
-                        else
-                        {
-                            Location = ParentWorldTransform->GetLocation();
-                        }
-                        WorldRotationQuat = ParentWorldTransform->GetRotation() * LocalRotation.Quaternion();
-                        Scale3D = ParentWorldTransform->GetScale3D() * LocalScale3D;
-                    }
-                    else if (bHasExplicitPos)
-                    {
-                        Location = GlobalYawQuat.RotateVector(LocalPosition)
-                            + FVector(CryImporter::GRPGlobalXYOffset.X, CryImporter::GRPGlobalXYOffset.Y, 0.0f)
-                            + LandscapeCenterOffset
-                            + FVector(0.0f, 0.0f, CryImporter::GRPGlobalZOffset);
-                        WorldRotationQuat = GlobalYawQuat * LocalRotation.Quaternion();
-                        Scale3D = LocalScale3D;
-                    }
-                    else if (!LayerName.IsEmpty())
-                    {
-                        if (const FVector* LayerFallbackLocation = LastKnownLocationByLayer.Find(LayerName))
-                        {
-                            Location = *LayerFallbackLocation;
-                            WorldRotationQuat = GlobalYawQuat * LocalRotation.Quaternion();
-                            Scale3D = LocalScale3D;
-                            UE_LOG(LogTemp, Warning,
-                                TEXT("CryImporter: Object '%s' has no Pos. Using last known location from Layer '%s'."),
-                                *FPaths::GetBaseFilename(PrefabPath),
-                                *LayerName);
-                        }
-                        else
+                        const TOptional<FTransform> Resolved = TransformResolver.Resolve(*Node, Local.Transform);
+                        if (!Resolved.IsSet())
                         {
                             UE_LOG(LogTemp, Warning,
-                                TEXT("CryImporter: Object '%s' has no Pos and no layer fallback for '%s'. Skipping object."),
-                                *FPaths::GetBaseFilename(PrefabPath),
-                                *LayerName);
+                                TEXT("CryImporter: Object '%s' has an unresolved GRP parent '%s'. Skipping object."),
+                                *ObjectName, *ParentId);
                             return;
                         }
+                        WorldPlacement = *Resolved;
                     }
                     else
                     {
+                        const FVector* Fallback = LastKnownLocationByLayer.Find(LayerName);
+                        if (LayerName.IsEmpty() || !Fallback)
+                        {
+                            UE_LOG(LogTemp, Warning,
+                                TEXT("CryImporter: Object '%s' has no Pos or Parent and no previous location for layer '%s'. Skipping object."),
+                                *ObjectName, *LayerName);
+                            return;
+                        }
+
+                        WorldPlacement = FTransform(
+                            GlobalYawQuat * Local.Transform.GetRotation(), *Fallback, Local.Transform.GetScale3D());
                         UE_LOG(LogTemp, Warning,
-                            TEXT("CryImporter: Object '%s' has no Pos and no Parent/Layer fallback. Skipping object."),
-                            *FPaths::GetBaseFilename(PrefabPath));
-                        return;
+                            TEXT("CryImporter: Object '%s' has no Pos. Using last known location from layer '%s'."),
+                            *ObjectName, *LayerName);
                     }
 
-                    const FRotator Rotation = WorldRotationQuat.Rotator().GetNormalized();
-
+                    const FVector Location = CryImporter::CalibratePlacementPosition(
+                        WorldPlacement.GetLocation(), PlacementScaleXY, PlacementOffsetXY);
+                    const FVector LocalPosition = Local.Transform.GetLocation();
+                    const FRotator Rotation = WorldPlacement.GetRotation().Rotator().GetNormalized();
+                    const FVector Scale3D = WorldPlacement.GetScale3D();
                     if (DebugLoggedTransforms < 8)
                     {
                         UE_LOG(LogTemp, Display,
@@ -2523,11 +2978,7 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
 
                         if (!LayerName.IsEmpty())
                         {
-                            LastKnownLocationByLayer.Add(LayerName, Location);
-                        }
-                        if (!ObjectId.IsEmpty())
-                        {
-                            WorldTransformByObjectId.Add(ObjectId, FTransform(Rotation, Location, Scale3D));
+                            LastKnownLocationByLayer.Add(LayerName, WorldPlacement.GetLocation());
                         }
                     }
                 }
@@ -2601,10 +3052,13 @@ void FCryImporterModule::ImportVEG(const FString& FilePath)
         return;
     }
 
+    if (!PreparePlacementImport(*World))
+    {
+        return;
+    }
+
     const FScopedTransaction Transaction(LOCTEXT("CryImportVegTransaction", "Import CryEngine VEG"));
     World->Modify();
-
-    const FVector LandscapeCenterOffset = FVector::ZeroVector;
 
     TMap<FString, UStaticMesh*> MeshByPathKey;
     TMultiMap<FString, UStaticMesh*> MeshByShortName;
@@ -2713,7 +3167,8 @@ void FCryImporterModule::ImportVEG(const FString& FilePath)
 
             const FVector LocalPosition = CryImporter::ConvertCryPositionToUE(CryPos);
             const FVector RotatedPosition = CryImporter::ApplyGlobalGroupYawToPosition(LocalPosition);
-            FVector Location = CryImporter::BuildFinalPlacementLocation(CryPos) + LandscapeCenterOffset;
+            const FVector Location = CryImporter::CalibratePlacementPosition(
+                CryImporter::BuildFinalPlacementLocation(CryPos), PlacementScaleXY, PlacementOffsetXY);
 
             if (DebugLoggedTransforms < 5)
             {

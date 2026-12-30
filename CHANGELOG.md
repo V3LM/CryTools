@@ -1,5 +1,19 @@
 ﻿# Changelog
 
+## [1.3.0] - 2026-12-30
+
+### Added
+
+- GRP and VEG placement calibration with **1024 (2160)** and **2048 (4320)** presets and manual XY adjustments.
+- Configurable smoothing radius and reversible smoothing for landscapes with Edit Layers.
+- Win64 editor packages for Unreal Engine 5.6.1 and 5.9.0.
+
+### Fixed
+
+- GRP resolves parent transforms even when a parent has no mesh or appears later in the file.
+- Placement uses the selected Landscape's world bounds and asks before using legacy offsets on an uncalibrated Landscape.
+- Smoothing refreshes pending Edit Layers and reuses the top CryTools smoothing layer, including layers with numeric suffixes from earlier builds.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

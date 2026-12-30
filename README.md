@@ -17,29 +17,28 @@ You only need one plugin installed:
 
 There is no separate plugin required for importer UI.
 
-## Requirements
-
-- The updated Win64 package builds on Unreal Engine 5.6.1. The packaging script accepts UE 5.5 through 5.9. Build and validate the plugin with the engine version you use.
-- C++ Unreal project.
-- Existing Unreal static meshes under configured **Asset Search Root** for `.grp` / `.veg` placement import.
-- Imported Cry meshes should keep names close to original `.cgf` / `.cga` / `.bld` filenames so placement import can resolve them.
-
 ## Installation
 
-1. Copy plugin to `Plugins/CryTools`.
-2. Generate project files if needed.
-3. Build `YourProjectEditor` (`Development Editor | Win64`).
-4. Open Unreal Editor.
-5. Open panel from `Tools -> Open CryTools`.
+1. Download the [Win64 ZIP for your engine version](https://github.com/V3LM/CryTools/releases/latest). CryTools 1.3.0 provides builds for **UE 5.6.1** and **UE 5.9.0**.
+2. Close Unreal Editor and extract the top-level `CryTools` folder into your project's `Plugins` directory. When updating, replace the previous plugin folder so the binaries and source files come from the same build. The descriptor should be at `Plugins/CryTools/CryTools.uplugin`.
+3. Open the project's `.uproject`. In **Edit → Plugins**, enable **CryTools** if needed and restart the editor when prompted.
+4. Choose **Tools → Open CryTools**.
+
+The release ZIP includes the Win64 editor DLL. For a source installation, generate the project's Visual Studio files and build its editor target in **Development Editor | Win64** with the matching Unreal installation.
 
 ## Usage
 
 ### Import
 
-1. Open `Tools -> Open CryTools`.
-2. Select `Import`.
-3. Set **Asset Search Root** (for example `/Game/Objects`).
-4. Click **Import GRP (.grp)** or **Import VEG (.veg)**.
+1. In **Import**, set **Asset Search Root** to the folder containing your Unreal Static Mesh assets, for example `/Game/Objects`. Keep asset names close to the original `.cgf`, `.cga`, or `.bld` filenames so CryTools can match them.
+2. Select the Landscape in the World Outliner. Load all its components if the level uses World Partition.
+3. In **Placement Calibration**, choose **1024 (2160)** for a 1024-sample CryEngine heightmap with a 2 m unit size, or **2048 (4320)** for 2048 samples with the same unit size. These presets enter source widths of 2048 m and 4096 m respectively. For another unit size or a rectangular map, fill in **Cry Terrain X (m)** and **Cry Terrain Y (m)** with the original dimensions.
+4. Click **Fit to Selected Landscape** to align the CryEngine XY origin with the Landscape corner. The fit accounts for the axis swap and adjusts placement spacing while preserving each mesh's scale. Leave the Landscape at its intended world location.
+5. Click **Import GRP (.grp)** for scene objects or **Import VEG (.veg)** for vegetation placements, then select the exported file. Both use the same fit.
+
+The numbers in parentheses are nominal Unreal target widths in metres. CryTools measures the selected Landscape. For example, 2160 vertices with 1 m spacing span 2159 m. For a custom source, multiply its heightmap size by the original CryEngine unit size. The fit applies to XY. Check a known point if the Landscape uses a custom elevation range or vertical offset.
+
+For manual alignment, use **Position Scale X/Y** to change spacing and **Extra X/Y Offset (cm)** to shift positions. Editing either switches the level to manual calibration. **Reset Placement Calibration** clears the fit and manual values. CryTools asks before using the legacy offset on an uncalibrated Landscape.
 
 ### GRP Entity Import
 
@@ -72,58 +71,48 @@ If a map was built with custom Far Cry Editor entity prototypes, those custom ma
 
 ### Static Meshes
 
-- **Snap to Landscape** moves selected actors with static mesh components so their pivot sits on the Landscape at the same XY.
-- **Export Selected Actors to JSON** saves the current actor selection and its transforms to a JSON file.
+Select actors in the viewport or World Outliner, then open **Static Meshes**.
+
+- Click **Snap to Landscape** to move selected actors vertically so their pivots sit on the Landscape.
+- Click **Export Selected Actors to JSON…** and choose a destination to save the selection and its transforms.
 
 ### Foliage
 
-- **Convert Static Mesh Actors to Foliage** replaces the eligible selected actors with instances. Choose a saved **Foliage Type** to reuse its collision, culling and other settings across levels. When a type is set, only actors using that mesh are converted. World Partition requires a saved type. Non-partitioned levels can also use local types.
-- **Convert Foliage to Static Mesh Actors** restores one actor per selected static-mesh foliage instance in its level, with the same world transform and material overrides from its Foliage Type. Use **Select** or **Lasso** in Foliage Mode (`Shift+3`) to pick instances. Actor Foliage is excluded. Both conversions support editor Undo.
-- Levels still store their instance placements when a Foliage Type is shared.
+1. To convert actors to foliage, select them in the viewport or World Outliner. In **Foliage**, choose a saved **Foliage Type** to share collision and culling settings across levels, then click **Convert Static Mesh Actors to Foliage**. With a type selected, CryTools converts actors that use its mesh. World Partition requires a saved type. Non-partitioned levels can also use a local type.
+2. To convert instances back, enter Foliage Mode (`Shift+3`) and pick static-mesh foliage instances with **Select** or **Lasso**. Click **Convert Foliage to Static Mesh Actors** to restore one actor per instance with its world transform and material overrides.
+
+Both conversions support Undo. Each level stores its instance placements when it shares a Foliage Type.
 
 ### Landscape
 
-- **Smooth Landscape** uses the selected Landscape and the controls in this category.
-- The tool requires a Landscape without **Edit Layers**. Keep layered landscapes intact.
+1. Select one Landscape in the World Outliner. Load all its components and unlock its levels.
+2. Open **Landscape**. Set **Smooth Strength** to control how far heights move per pass and **Smooth Radius (samples)** to control how many neighbouring samples contribute.
+3. Keep **Preserve Average Height** enabled to keep overall elevation close to its starting value. **Preserve Shape (Bilateral)** keeps sharp height changes. Turn it off to smooth more strongly across steps and edges.
+4. Click **Smooth Landscape**. CryTools refreshes Edit Layers automatically and uses a **CryTools Smooth** layer. Subsequent passes update the top smoothing layer, including older numbered layers such as `CryTools Smooth6`.
+5. Use **Undo** to revert the last pass or hide the smoothing layers to see the terrain underneath. On a Landscape without Edit Layers, the button edits the heightmap directly.
+
+Creating a smoothing layer takes one free slot. A visible, unlocked, additive smoothing layer at the top of the stack can be updated at the layer limit. Keep its height alpha at 1 and its brush list empty.
 
 ### Building version-specific Win64 packages
 
 Run the following from the plugin root with a matching MSVC toolchain for each editor:
 
 ```powershell
-./Scripts/Build-Win64.ps1 -EngineRoot @('C:\Program Files\Epic Games\UE_5.5', 'C:\Program Files\Epic Games\UE_5.6')
+./Scripts/Build-Win64.ps1 -EngineRoot @('C:\Program Files\Epic Games\UE_5.6', 'C:\Program Files\Epic Games\UE_5.9')
 ```
 
-Pass the installed UE 5.7, 5.8 and 5.9 paths the same way. Each build uses that engine installation's AutomationTool, writes a separate folder under `../CryToolsPackages`, and checks the generated engine version and Win64 editor DLL. Use the package for your engine's minor version. The same source can be built inside a C++ project without pinning the source descriptor to a minor version.
+The script accepts UE 5.5 through 5.9. Each build uses the specified installation's AutomationTool, writes a separate folder under `../CryToolsPackages`, and checks the engine metadata and Win64 editor DLL. Build and validate other engine versions against your own installation.
 
 ## Current Placement Transform Setup
 
-### Landscape
-
-- Before import, reset Landscape transform to world zero on all axes.
-- Global XY offset: `X=-0`, `Y=-0`
-- Global Z offset: `Z=-0`
-
-### GRP
-
-- Global group yaw: `+90` (Z axis)
-- Global XY offset: `X=-1386`, `Y=-566`
-- Global Z offset: `Z=-12848`
-- Local object transforms are composed with parent hierarchy (`Parent` / `Id`) so child local pos/rot/scale stay relative to parent.
-
-### VEG
-
-- Uses global placement pipeline with project offset:
-- `X=-1386`, `Y=-566`, `Z=-12848`
-- Uses global group yaw conversion path.
+- GRP and VEG both use the CryEngine-to-Unreal axis conversion and a +90° yaw.
+- GRP resolves local transforms through the `Parent` / `Id` hierarchy, including parents without meshes and parents listed later in the file.
+- **Fit to Selected Landscape** aligns the source origin to the selected Landscape corner. Legacy placement uses X = −1386 cm and Y = −566 cm. Both retain the existing Z offset of −12848 cm.
 
 ## Important Notes
 
 - `.grp` / `.veg` import uses existing Unreal static meshes. It does not rebuild Cry source meshes during placement import.
 - GRP entity/prototype import resolves Cry model paths to existing Unreal static meshes under **Asset Search Root**. If a mapped `.cgf` has not been imported to Unreal, that object will be skipped and reported in Output Log.
-- For this project pipeline, after creating a new landscape, always reset landscape transform to:
-  `Location X=0, Y=0, Z=0`.
-- On default Unreal `2017x2017` landscape workflow, placement can still have visible mismatch versus original Cry map in some areas.
 - Some meshes/plants may still need manual cleanup adjustment after import.
 
 ## Known Limitations

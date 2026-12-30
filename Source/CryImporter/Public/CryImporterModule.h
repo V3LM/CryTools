@@ -9,6 +9,8 @@ class SDockTab;
 class FSpawnTabArgs;
 class FReply;
 class SWidget;
+class ALandscape;
+class UWorld;
 
 class CRYIMPORTER_API FCryImporterModule : public IModuleInterface
 {
@@ -29,6 +31,7 @@ private:
 
     TSharedRef<SDockTab> OnSpawnPluginTab(const FSpawnTabArgs& SpawnTabArgs);
     TSharedRef<SWidget> BuildImportPanel();
+    TSharedRef<SWidget> BuildPlacementCalibration();
     TSharedRef<SWidget> BuildStaticMeshPanel();
     TSharedRef<SWidget> BuildFoliagePanel();
     TSharedRef<SWidget> BuildLandscapePanel();
@@ -39,6 +42,12 @@ private:
     FReply HandleImportAnimationButtonClicked();
     FReply HandleExportButtonClicked();
     FReply HandleResetAssetSearchPathClicked();
+    FReply HandleFitPlacementToLandscapeClicked();
+    FReply HandleResetPlacementCalibrationClicked();
+    bool FitPlacementToLandscape(ALandscape* Landscape, FText& OutError);
+    bool PreparePlacementImport(UWorld& World);
+    void SetManualPlacementValue(double& Value, double NewValue);
+    FText GetPlacementCalibrationStatus() const;
     FReply HandleResetGameTexturesRootPathClicked();
     FReply HandleResetImportSaveRootPathClicked();
     FReply HandleLandscapeSmoothClicked();
@@ -83,6 +92,11 @@ private:
     ECheckBoxState GetLandscapeSmoothBilateralState() const;
 
     FString AssetSearchRootPath;
+    FVector2D PlacementScaleXY = FVector2D(1.0, 1.0);
+    FVector2D PlacementOffsetXY = FVector2D::ZeroVector;
+    FVector2D CryTerrainSizeMeters = FVector2D::ZeroVector;
+    TWeakObjectPtr<UWorld> PlacementCalibrationWorld;
+    TWeakObjectPtr<ALandscape> PlacementLandscape;
     FString GameTexturesRootPath;
     FString ImportSaveRootPath;
     FString LastGeometryImportError;
@@ -90,6 +104,7 @@ private:
     FSoftObjectPath ConversionFoliageTypePath;
     FText FoliageConversionError;
     float LandscapeSmoothStrength = 0.3f;
+    int32 LandscapeSmoothRadius = 4;
     bool bLandscapeSmoothPreserveMean = true;
     bool bLandscapeSmoothUseBilateral = true;
     float LandscapeSmoothRangeSigma = 256.0f;
