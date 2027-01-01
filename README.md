@@ -19,7 +19,7 @@ There is no separate plugin required for importer UI.
 
 ## Installation
 
-1. Download the [Win64 ZIP for your engine version](https://github.com/V3LM/CryTools/releases/latest). CryTools 1.4.0 provides builds for **UE 5.6.1** and **UE 5.9.0**.
+1. Download the [Win64 ZIP for your engine version](https://github.com/V3LM/CryTools/releases/latest). CryTools 1.5.0 provides builds for **UE 5.6.1** and **UE 5.9.0**.
 2. Close Unreal Editor and extract the top-level `CryTools` folder into your project's `Plugins` directory. When updating, replace the previous plugin folder so the binaries and source files come from the same build. The descriptor should be at `Plugins/CryTools/CryTools.uplugin`.
 3. Open the project's `.uproject`. In **Edit → Plugins**, enable **CryTools** if needed and restart the editor when prompted.
 4. Choose **Tools → Open CryTools**.
@@ -34,8 +34,8 @@ The release ZIP includes the Win64 editor DLL. For a source installation, genera
 2. Select the Landscape in the World Outliner. Load all its components if the level uses World Partition.
 3. In **Placement Calibration**, choose **1024 (2160)** for a 1024-sample CryEngine heightmap with a 2 m unit size, or **2048 (4320)** for 2048 samples with the same unit size. These presets enter source widths of 2048 m and 4096 m respectively. For another unit size or a rectangular map, fill in **Cry Terrain X (m)** and **Cry Terrain Y (m)** with the original dimensions.
 4. Click **Fit to Selected Landscape** to use the selected Landscape for both imports.
-5. Click **Import GRP (.grp)** to load static geometry into **StaticMesh** in the World Outliner. If you stretched the heightmap to fill the Landscape, use a matching terrain landmark to align the imported geometry. Select the actors in **StaticMesh** to move the whole layout, or select the parts of a structure and move them together to preserve its joints.
-6. Click **Import VEG (.veg)** to load vegetation into **Vegetation**. Meshes with `grass` in their name go into **Vegetation/Grass**. When the heightmap fills the Landscape, the full-width VEG fit takes care of the XY alignment automatically.
+5. Click **Import GRP (.grp)** to load static geometry. The World Outliner creates a top-level folder for each GRP layer that has imported actors. Actors with no layer go into **Other**. If you stretched the heightmap to fill the Landscape, use a matching terrain landmark to align the imported geometry. Select all imported actors to move the whole layout, or select the parts of a structure and move them together to preserve its joints.
+6. Click **Import VEG (.veg)** to load vegetation into **Vegetation**. Each VEG category becomes an Outliner subfolder, for example **Vegetation/trees** or **Vegetation/bushes**. Actors with no category go directly into **Vegetation**. When the heightmap fills the Landscape, the full-width VEG fit takes care of the XY alignment automatically.
 
 With a 2 m CryEngine unit size, a 1024-sample map spans **2048 m** and a 2048-sample map spans **4096 m**. At 1 m spacing, Unreal Landscapes with 2160 or 4320 vertices span **2159 m** or **4319 m**. Stretching the 2048 m GRP layout to 2159 m would put its pivots about **5.4%** farther apart and open gaps between adjoining meshes. CryTools centers GRP at its original width and preserves the spacing of its pieces. On a stretched heightmap, this is why you may need to reposition GRP structures.
 

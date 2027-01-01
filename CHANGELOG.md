@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## [1.5.0] - 2027-01-01
+
+- GRP actors go into top-level World Outliner folders named after their source layers. Actors without a layer go into **Other**.
+- VEG actors go into their source category under **Vegetation**. Actors without a category go directly into **Vegetation**.
+- Placement follows 1.4.0. GRP retains the original layout and VEG fits the measured Landscape.
+- Win64 builds for Unreal Engine 5.6.1 and 5.9.0.
+
 ## [1.4.0] - 2027-01-01
 
 ### Fixed
