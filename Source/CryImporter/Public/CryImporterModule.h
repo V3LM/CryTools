@@ -26,6 +26,9 @@ public:
     void SetAssetSearchRootPath(const FString& InPath);
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FCryToolsLandscapePlacementTest;
+#endif
     void RegisterMenus();
     void OpenPluginWindow();
 

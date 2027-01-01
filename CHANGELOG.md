@@ -1,5 +1,17 @@
 ﻿# Changelog
 
+## [1.4.0] - 2027-01-01
+
+### Fixed
+
+- Landscape fitting preserves the original GRP distances between mesh pivots so connected pieces keep their spacing. The CryEngine 1024 and 2048 presets keep their 2048 m and 4096 m spans respectively. VEG continues to fit the full measured Unreal Landscape.
+
+### Added
+
+- World Outliner folders **StaticMesh** for GRP, **Vegetation** for VEG, and **Vegetation/Grass** for VEG mesh names containing `grass`.
+- Import instructions for moving GRP structures as a group and fitting VEG automatically.
+- Win64 builds for Unreal Engine 5.6.1 and 5.9.0.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

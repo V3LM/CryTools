@@ -19,7 +19,7 @@ There is no separate plugin required for importer UI.
 
 ## Installation
 
-1. Download the [Win64 ZIP for your engine version](https://github.com/V3LM/CryTools/releases/latest). CryTools 1.3.0 provides builds for **UE 5.6.1** and **UE 5.9.0**.
+1. Download the [Win64 ZIP for your engine version](https://github.com/V3LM/CryTools/releases/latest). CryTools 1.4.0 provides builds for **UE 5.6.1** and **UE 5.9.0**.
 2. Close Unreal Editor and extract the top-level `CryTools` folder into your project's `Plugins` directory. When updating, replace the previous plugin folder so the binaries and source files come from the same build. The descriptor should be at `Plugins/CryTools/CryTools.uplugin`.
 3. Open the project's `.uproject`. In **Edit → Plugins**, enable **CryTools** if needed and restart the editor when prompted.
 4. Choose **Tools → Open CryTools**.
@@ -33,10 +33,15 @@ The release ZIP includes the Win64 editor DLL. For a source installation, genera
 1. In **Import**, set **Asset Search Root** to the folder containing your Unreal Static Mesh assets, for example `/Game/Objects`. Keep asset names close to the original `.cgf`, `.cga`, or `.bld` filenames so CryTools can match them.
 2. Select the Landscape in the World Outliner. Load all its components if the level uses World Partition.
 3. In **Placement Calibration**, choose **1024 (2160)** for a 1024-sample CryEngine heightmap with a 2 m unit size, or **2048 (4320)** for 2048 samples with the same unit size. These presets enter source widths of 2048 m and 4096 m respectively. For another unit size or a rectangular map, fill in **Cry Terrain X (m)** and **Cry Terrain Y (m)** with the original dimensions.
-4. Click **Fit to Selected Landscape** to align the CryEngine XY origin with the Landscape corner. The fit accounts for the axis swap and adjusts placement spacing while preserving each mesh's scale. Leave the Landscape at its intended world location.
-5. Click **Import GRP (.grp)** for scene objects or **Import VEG (.veg)** for vegetation placements, then select the exported file. Both use the same fit.
+4. Click **Fit to Selected Landscape** to use the selected Landscape for both imports.
+5. Click **Import GRP (.grp)** to load static geometry into **StaticMesh** in the World Outliner. If you stretched the heightmap to fill the Landscape, use a matching terrain landmark to align the imported geometry. Select the actors in **StaticMesh** to move the whole layout, or select the parts of a structure and move them together to preserve its joints.
+6. Click **Import VEG (.veg)** to load vegetation into **Vegetation**. Meshes with `grass` in their name go into **Vegetation/Grass**. When the heightmap fills the Landscape, the full-width VEG fit takes care of the XY alignment automatically.
 
-The numbers in parentheses are nominal Unreal target widths in metres. CryTools measures the selected Landscape. For example, 2160 vertices with 1 m spacing span 2159 m. For a custom source, multiply its heightmap size by the original CryEngine unit size. The fit applies to XY. Check a known point if the Landscape uses a custom elevation range or vertical offset.
+With a 2 m CryEngine unit size, a 1024-sample map spans **2048 m** and a 2048-sample map spans **4096 m**. At 1 m spacing, Unreal Landscapes with 2160 or 4320 vertices span **2159 m** or **4319 m**. Stretching the 2048 m GRP layout to 2159 m would put its pivots about **5.4%** farther apart and open gaps between adjoining meshes. CryTools centers GRP at its original width and preserves the spacing of its pieces. On a stretched heightmap, this is why you may need to reposition GRP structures.
+
+To keep the original terrain scale on a new 2160-vertex Landscape, place the 2048 m heightmap footprint in a **2049 × 2049** vertex area at 1 m spacing. Fill the remaining rows and columns with border data. This leaves 55 vertices on one side and 56 on the other for each axis. Apply the same bounds to any paint masks. For a padded heightmap, use manual VEG calibration if you want vegetation confined to the original footprint. The automatic VEG fit covers the full Landscape, including the border.
+
+The fit applies to XY. For a custom source, multiply the heightmap size by the original CryEngine unit size. Check a known point if the Landscape uses a custom elevation range or vertical offset.
 
 For manual alignment, use **Position Scale X/Y** to change spacing and **Extra X/Y Offset (cm)** to shift positions. Editing either switches the level to manual calibration. **Reset Placement Calibration** clears the fit and manual values. CryTools asks before using the legacy offset on an uncalibrated Landscape.
 
@@ -107,13 +112,13 @@ The script accepts UE 5.5 through 5.9. Each build uses the specified installatio
 
 - GRP and VEG both use the CryEngine-to-Unreal axis conversion and a +90° yaw.
 - GRP resolves local transforms through the `Parent` / `Id` hierarchy, including parents without meshes and parents listed later in the file.
-- **Fit to Selected Landscape** aligns the source origin to the selected Landscape corner. Legacy placement uses X = −1386 cm and Y = −566 cm. Both retain the existing Z offset of −12848 cm.
+- **Fit to Selected Landscape** centers the original GRP footprint and fits VEG to the Landscape bounds. Legacy placement uses X = −1386 cm and Y = −566 cm. Both retain the existing Z offset of −12848 cm.
 
 ## Important Notes
 
 - `.grp` / `.veg` import uses existing Unreal static meshes. It does not rebuild Cry source meshes during placement import.
 - GRP entity/prototype import resolves Cry model paths to existing Unreal static meshes under **Asset Search Root**. If a mapped `.cgf` has not been imported to Unreal, that object will be skipped and reported in Output Log.
-- Some meshes/plants may still need manual cleanup adjustment after import.
+- On a stretched heightmap, structures at different points can need different XY shifts to match their terrain landmarks. Move each structure together to preserve its joints.
 
 ## Known Limitations
 

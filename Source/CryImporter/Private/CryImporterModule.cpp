@@ -47,6 +47,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Tests/AutomationEditorCommon.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FCryImporterModule"
@@ -1402,6 +1403,142 @@ bool FCryToolsGRPParentTransformTest::RunTest(const FString& Parameters)
             .Equals(FVector(8714.0, 1434.0, -9848.0), 0.001));
     return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCryToolsLandscapePlacementTest, "CryTools.Import.GRP.LandscapePlacement",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCryToolsLandscapePlacementTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+    if (!TestNotNull(TEXT("A test world is available"), World))
+    {
+        return false;
+    }
+
+    ALandscape* Landscape = World->SpawnActor<ALandscape>(FVector(-3150.0, -3150.0, 0.0), FRotator::ZeroRotator);
+    if (!TestNotNull(TEXT("The test Landscape spawns"), Landscape))
+    {
+        return false;
+    }
+    Landscape->SetActorScale3D(FVector(100.0));
+    TMap<FGuid, TArray<uint16>> HeightData;
+    HeightData.Add(FGuid()).Init(32768, 64 * 64);
+    TMap<FGuid, TArray<FLandscapeImportLayerInfo>> MaterialData;
+    MaterialData.Add(FGuid());
+    Landscape->Import(FGuid::NewGuid(), 0, 0, 63, 63, 1, 63, HeightData, nullptr,
+        MaterialData, ELandscapeImportAlphamapType::Additive, TArrayView<const FLandscapeLayer>());
+    Landscape->CreateLandscapeInfo();
+
+    UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+    if (!TestNotNull(TEXT("The built-in one-metre cube loads"), Cube))
+    {
+        return false;
+    }
+    const FString FixtureRoot = TEXT("/Game/CryToolsTests/") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+    UPackage* Package = CreatePackage(*(FixtureRoot / TEXT("CryToolsFixtureCube")));
+    UStaticMesh* FixtureMesh = DuplicateObject(Cube, Package, TEXT("CryToolsFixtureCube"));
+    FAssetRegistryModule::AssetCreated(FixtureMesh);
+    UPackage* GrassPackage = CreatePackage(*(FixtureRoot / TEXT("FixtureGrAsS")));
+    UStaticMesh* GrassMesh = DuplicateObject(Cube, GrassPackage, TEXT("FixtureGrAsS"));
+    FAssetRegistryModule::AssetCreated(GrassMesh);
+    ON_SCOPE_EXIT
+    {
+        FAssetRegistryModule::AssetDeleted(FixtureMesh);
+        FAssetRegistryModule::AssetDeleted(GrassMesh);
+    };
+
+    const FString FilePath = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("CryToolsFixture"), TEXT(".grp"));
+    ON_SCOPE_EXIT { IFileManager::Get().Delete(*FilePath); };
+    if (!TestTrue(TEXT("The synthetic GRP was written"), FFileHelper::SaveStringToFile(
+        TEXT("<Objects>")
+        TEXT("<Object Type=\"Group\" Id=\"group\" Pos=\"20,25,0\"/>")
+        TEXT("<Object Type=\"Brush\" Prefab=\"CryToolsFixtureCube.cgf\" Parent=\"group\" Pos=\"-0.5,0,0\"/>")
+        TEXT("<Object Type=\"Brush\" Prefab=\"CryToolsFixtureCube.cgf\" Parent=\"group\" Pos=\"0.5,0,0\"/>")
+        TEXT("<Object Type=\"Brush\" Prefab=\"CryToolsFixtureCube.cgf\" Parent=\"group\" Pos=\"0,1.5,1\" Angles=\"0,0,30\" Scale=\"1,2,3\"/>")
+        TEXT("</Objects>"), *FilePath)))
+    {
+        return false;
+    }
+
+    FCryImporterModule Importer;
+    Importer.SetAssetSearchRootPath(FixtureRoot);
+    Importer.CryTerrainSizeMeters = FVector2D(60.0);
+    FText FitError;
+    if (!TestTrue(TEXT("The 60 m source fits into the 63 m test Landscape"), Importer.FitPlacementToLandscape(Landscape, FitError)))
+    {
+        AddError(FitError.ToString());
+        return false;
+    }
+    TestTrue(TEXT("Full-width fit would stretch the pivots by five percent"),
+        Importer.PlacementScaleXY.Equals(FVector2D(1.05), 0.0001));
+    Importer.ImportGRP(FilePath);
+
+    TArray<AStaticMeshActor*> Actors;
+    for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
+    {
+        if (It->GetStaticMeshComponent()->GetStaticMesh() == FixtureMesh)
+        {
+            Actors.Add(*It);
+        }
+    }
+    if (!TestEqual(TEXT("All three mesh actors were imported"), Actors.Num(), 3))
+    {
+        return false;
+    }
+    Actors.Sort([](const AStaticMeshActor& A, const AStaticMeshActor& B)
+    {
+        return A.GetActorLocation().Y < B.GetActorLocation().Y;
+    });
+    const AStaticMeshActor& First = *Actors[0];
+    const AStaticMeshActor& Angled = *Actors[1];
+    const AStaticMeshActor& Second = *Actors[2];
+    TestTrue(TEXT("GRP children use their parent position and preserve relative spacing"),
+        First.GetActorLocation().Equals(FVector(-500.0, -1050.0, -12848.0), 0.01) &&
+        Second.GetActorLocation().Equals(FVector(-500.0, -950.0, -12848.0), 0.01));
+    TestTrue(TEXT("The two cube faces meet without a gap"), FMath::IsNearlyEqual(
+        First.GetComponentsBoundingBox().Max.Y, Second.GetComponentsBoundingBox().Min.Y, 0.05));
+    TestTrue(TEXT("GRP meshes without Angles inherit the existing group yaw"),
+        First.GetActorRotation().Equals(FRotator(0.0, 90.0, 0.0), 0.01));
+    TestTrue(TEXT("The third mesh retains its original placement, yaw and per-axis scale"),
+        Angled.GetActorLocation().Equals(FVector(-350.0, -1000.0, -12748.0), 0.01) &&
+        Angled.GetActorRotation().Equals(FRotator(0.0, 60.0, 0.0), 0.01) &&
+        Angled.GetActorScale3D().Equals(FVector(1.0, 2.0, 3.0), 0.01));
+
+    for (const AStaticMeshActor* Actor : Actors)
+    {
+        TestEqual(TEXT("GRP actors go into StaticMesh"), Actor->GetFolderPath(), FName(TEXT("StaticMesh")));
+    }
+
+    const FString VegPath = FPaths::ChangeExtension(FilePath, TEXT("veg"));
+    ON_SCOPE_EXIT { IFileManager::Get().Delete(*VegPath); };
+    if (!TestTrue(TEXT("The synthetic VEG was written"), FFileHelper::SaveStringToFile(
+        TEXT("<Vegetation>")
+        TEXT("<VegetationObject FileName=\"CryToolsFixtureCube.cgf\">")
+        TEXT("<Instances><Instance Pos=\"20,25,0\"/></Instances></VegetationObject>")
+        TEXT("<VegetationObject FileName=\"FixtureGrAsS.cgf\">")
+        TEXT("<Instances><Instance Pos=\"20,25,0\"/></Instances></VegetationObject>")
+        TEXT("</Vegetation>"), *VegPath)))
+    {
+        return false;
+    }
+
+    Importer.ImportVEG(VegPath);
+    int32 VegetationCount = 0;
+    for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
+    {
+        const UStaticMesh* Mesh = It->GetStaticMeshComponent()->GetStaticMesh();
+        if ((Mesh == FixtureMesh || Mesh == GrassMesh) && !Actors.Contains(*It))
+        {
+            ++VegetationCount;
+            TestTrue(TEXT("VEG still uses the full Landscape fit"),
+                It->GetActorLocation().Equals(FVector(-525.0, -1050.0, -12848.0), 0.01));
+            const FName Folder(Mesh == GrassMesh ? TEXT("Vegetation/Grass") : TEXT("Vegetation"));
+            TestEqual(TEXT("VEG actors go into their vegetation folder"), It->GetFolderPath(), Folder);
+        }
+    }
+    TestEqual(TEXT("Both vegetation actors were imported"), VegetationCount, 2);
+    return true;
+}
 #endif
 
 void FCryImporterModule::StartupModule()
@@ -2750,6 +2887,17 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
     TMap<FString, FVector> LastKnownLocationByLayer;
     CryImporter::FGRPTransformResolver TransformResolver(*RootNode);
     const FQuat GlobalYawQuat(FVector::UpVector, FMath::DegreesToRadians(CryImporter::GlobalYawOffsetDeg));
+    FVector2D GRPScale = PlacementScaleXY;
+    FVector2D GRPOffset = PlacementOffsetXY;
+    if (PlacementLandscape.IsValid())
+    {
+        // Center the original footprint. Stretching the pivots opens gaps in modular geometry.
+        const FVector2D SourceHalfSpan(CryTerrainSizeMeters.Y * 50.0, CryTerrainSizeMeters.X * 50.0);
+        GRPOffset += SourceHalfSpan * (PlacementScaleXY - FVector2D(1.0));
+        GRPScale = FVector2D(1.0);
+    }
+    UE_LOG(LogTemp, Display, TEXT("CryImporter: GRP position scale %s, extra offset %s cm."),
+        *GRPScale.ToString(), *GRPOffset.ToString());
     int32 DebugLoggedTransforms = 0;
     int32 DebugLoggedUnresolved = 0;
     int32 ObjectModelPathCount = 0;
@@ -2937,7 +3085,7 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                     }
 
                     const FVector Location = CryImporter::CalibratePlacementPosition(
-                        WorldPlacement.GetLocation(), PlacementScaleXY, PlacementOffsetXY);
+                        WorldPlacement.GetLocation(), GRPScale, GRPOffset);
                     const FVector LocalPosition = Local.Transform.GetLocation();
                     const FRotator Rotation = WorldPlacement.GetRotation().Rotator().GetNormalized();
                     const FVector Scale3D = WorldPlacement.GetScale3D();
@@ -2970,6 +3118,7 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                         Actor->SetActorScale3D(Scale3D);
                         Actor->SetActorLocationAndRotation(Location, Rotation, false, nullptr, ETeleportType::TeleportPhysics);
                         Actor->SetActorLabel(FPaths::GetBaseFilename(PrefabPath));
+                        Actor->SetFolderPath(FName(TEXT("StaticMesh")));
 
                         if (bImportPhysicsMaterialMetadata && !MaterialString.IsEmpty())
                         {
@@ -3130,6 +3279,11 @@ void FCryImporterModule::ImportVEG(const FString& FilePath)
             continue;
         }
 
+        const FString MeshName = FPaths::GetBaseFilename(PrefabPath);
+        const bool bIsGrass = SelectedMesh->GetName().Contains(TEXT("grass"), ESearchCase::IgnoreCase)
+            || MeshName.Contains(TEXT("grass"), ESearchCase::IgnoreCase);
+        const FName FolderPath(bIsGrass ? TEXT("Vegetation/Grass") : TEXT("Vegetation"));
+
         float ObjectSize = 1.0f;
         if (!CryImporter::TryParseFloat(VegetationObjectNode->GetAttribute(TEXT("Size")), ObjectSize) || ObjectSize <= 0.0f)
         {
@@ -3221,7 +3375,8 @@ void FCryImporterModule::ImportVEG(const FString& FilePath)
 
             Actor->SetActorScale3D(Scale3D);
             Actor->SetActorLocationAndRotation(Location, Rotation, false, nullptr, ETeleportType::TeleportPhysics);
-            Actor->SetActorLabel(FPaths::GetBaseFilename(PrefabPath));
+            Actor->SetActorLabel(MeshName);
+            Actor->SetFolderPath(FolderPath);
             if (bImportPhysicsMaterialMetadata && !MaterialString.IsEmpty())
             {
                 CryImporter::AddTagIfMissing(Actor, FString::Printf(TEXT("CryPhysMat:%s"), *MaterialString));
