@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## [1.6.0] — Experimental
+
+- GRP `.cga` references can select an existing Skeletal Mesh by asset path or unique name.
+- GRP imports apply bone snapshots from a sibling `.poses.xml` by object GUID and save the pose as a stopped animation sequence.
+- A CryEngine 1.40 Sandbox source adapter writes the pose snapshot with Save Selection.
+
 ## [1.5.0] - 2027-01-01
 
 - GRP actors go into top-level World Outliner folders named after their source layers. Actors without a layer go into **Other**.

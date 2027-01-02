@@ -53,6 +53,8 @@ GRP import supports several CryEngine object sources:
 - Entity objects with direct model fields such as `objModel`, `fileModel`, `object_Model`, `fileGunModel`, `fileObject`, and related model attributes.
 - `PrototypeEntity` objects that only store a `Prototype` GUID and scene instance `Name`.
 
+For a `.cga` model reference, CryTools first looks for an existing **Skeletal Mesh** with the same asset path or a unique matching name under **Asset Search Root**. The actor uses the GRP object's transform and layer. If no Skeletal Mesh matches, CryTools uses the standard Static Mesh lookup. CryTools 1.6 can also apply a bone snapshot to a matched actor during this same import.
+
 For `PrototypeEntity`, CryTools uses an embedded database generated from Far Cry `Editor/EntityLibrary` XML files. The database maps:
 
 - `Prototype Id -> Cry model path`
@@ -73,6 +75,26 @@ The embedded database is stored in:
 The plugin does not require the original Far Cry Editor XML files at runtime for these built-in mappings. If the original `Editor/EntityLibrary` folder is present, CryTools can also read it as an extra/fallback source.
 
 If a map was built with custom Far Cry Editor entity prototypes, those custom mappings must be added manually. Add the custom entity `Name`, `Prototype Id`, and Cry model path to the embedded table, or provide the original custom `Editor/EntityLibrary/*.xml` files where CryTools can read them as a fallback source.
+
+### CGA skeletal placement and poses in CryTools 1.6
+
+#### Example Unreal asset
+
+Import a rigged mesh as **Skeletal Mesh** in the Unreal Content Browser. For a GRP reference to `Objects/Props/PracticeArm.cga`, an example matching asset is `/Game/Objects/Props/PracticeArm`. Set **Asset Search Root** to `/Game/Objects`. The matching name is `PracticeArm`. The Unreal asset uses its own Skeleton with bones named `root` and `hinge`, matching the source CGA nodes. Keep the asset in its normal reference pose at import time so CryTools can apply the captured change to that reference.
+
+#### Capture and import
+
+1. In a working copy of the CryEngine 1.40 source tree, run `python Tools/CryEngine1/apply_pose_export.py <path-to-SourceCode> --check`. Use the path to the script from the CryTools package or source checkout. Run the same command without `--check`, then rebuild Sandbox using the toolchain required by the legacy Editor project.
+2. Open your scene in that Sandbox build. Once the intended pose is visible, select the objects and use the normal **Save Selection** command. Sandbox writes `Scene.grp` and `Scene.poses.xml` next to each other. The snapshot contains the evaluated model-space transforms of CGA nodes in slot 0 and the corresponding reference transforms.
+3. Copy both files into the same directory. In Unreal, choose **Import GRP (.grp)** and select `Scene.grp`. The importer automatically loads the matching `Scene.poses.xml` and applies each capture to the actor with the same GRP `Id`. Two instances of `PracticeArm` can have different snapshots.
+4. Save the level and its generated pose sequences. CryTools puts them under the configured **Import Save Root**, in **Poses**. It creates a short sequence whose frames hold the same pose and leaves playback stopped. A separate source animation clip is optional.
+
+#### Troubleshooting
+
+- If the actor uses the reference pose, check the **applied poses** count in the Unreal Output Log, then check the two file names and the object's `Id` in both files. Older GRP exports need a new snapshot from the source scene to apply the scene pose.
+- If several Skeletal Mesh assets have the same short name, use the matching folder path so CryTools can select the right one. A `.cga` without a Skeletal Mesh match can still use its existing Static Mesh asset.
+- Bone tracks match by name on the Unreal asset and its Skeleton. A renamed or missing joint keeps its normal reference transform relative to its parent. The imported mesh must face the same model axes used by the normal CryTools placement pipeline. A rig with a different hierarchy or orientation needs retargeting before the result can match.
+- If Sandbox writes an empty pose file, make sure the selected CGA is attached to a live editor entity in character slot 0 and that its pose is visible. A static brush has no evaluated skeleton to export.
 
 ### Static Meshes
 

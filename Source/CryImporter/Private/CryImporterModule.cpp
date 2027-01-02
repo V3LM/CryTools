@@ -1,17 +1,22 @@
 #include "CryImporterModule.h"
+#include "CryImporterPose.h"
 
 #include "Algo/AllOf.h"
+#include "Animation/AnimSequence.h"
+#include "Animation/SkeletalMeshActor.h"
 #include "AssetToolsModule.h"
 #include "AssetImportTask.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "DesktopPlatformModule.h"
 #include "Editor.h"
 #include "Engine/Selection.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshSocket.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Framework/Docking/TabManager.h"
 #include "Framework/Commands/UIAction.h"
@@ -46,6 +51,8 @@
 #include "XmlParser.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+#include "Animation/AnimData/IAnimationDataModel.h"
+#include "Animation/Skeleton.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/AutomationEditorCommon.h"
 #endif
@@ -608,31 +615,46 @@ namespace CryImporter
         return Keys;
     }
 
+    template <typename AssetType>
+    static void IndexMeshAsset(const FAssetData& Asset, AssetType* Mesh,
+        TMap<FString, AssetType*>& MeshByPathKey, TMultiMap<FString, AssetType*>& MeshByShortName)
+    {
+        MeshByPathKey.Add(BuildAssetPathKey(Asset), Mesh);
+        TArray<FString> NameVariants;
+        AddUniqueString(NameVariants, Asset.AssetName.ToString().ToLower());
+        AddUniqueString(NameVariants, NormalizeNameKey(Asset.AssetName.ToString()));
+        for (const FString& NameKey : NameVariants)
+        {
+            MeshByShortName.Add(NameKey, Mesh);
+        }
+    }
+
+    template <typename AssetType>
     static bool TryResolveMeshByCryPath(
         const FString& PrefabPath,
-        const TMap<FString, UStaticMesh*>& MeshByPathKey,
-        const TMultiMap<FString, UStaticMesh*>& MeshByShortName,
-        UStaticMesh*& OutMesh)
+        const TMap<FString, AssetType*>& MeshByPathKey,
+        const TMultiMap<FString, AssetType*>& MeshByShortName,
+        AssetType*& OutMesh)
     {
         OutMesh = nullptr;
 
         const TArray<FString> PathKeys = BuildPrefabPathKeyVariants(PrefabPath);
         for (const FString& PathKey : PathKeys)
         {
-            if (UStaticMesh* const* FoundByPath = MeshByPathKey.Find(PathKey))
+            if (AssetType* const* FoundByPath = MeshByPathKey.Find(PathKey))
             {
                 OutMesh = *FoundByPath;
                 return true;
             }
         }
 
-        TArray<UStaticMesh*> CandidatesUnique;
+        TArray<AssetType*> CandidatesUnique;
         const TArray<FString> NameKeys = BuildShortNameVariants(PrefabPath);
         for (const FString& NameKey : NameKeys)
         {
-            TArray<UStaticMesh*> Candidates;
+            TArray<AssetType*> Candidates;
             MeshByShortName.MultiFind(NameKey, Candidates);
-            for (UStaticMesh* Candidate : Candidates)
+            for (AssetType* Candidate : Candidates)
             {
                 CandidatesUnique.AddUnique(Candidate);
             }
@@ -647,7 +669,7 @@ namespace CryImporter
         if (CandidatesUnique.Num() > 1)
         {
             UE_LOG(LogTemp, Warning,
-                TEXT("CryImporter: Ambiguous short-name match for '%s' (%d candidates). Skipping object."),
+                TEXT("CryImporter: Ambiguous short-name match for '%s' (%d candidates). Use a matching asset path."),
                 *FPaths::GetBaseFilename(PrefabPath),
                 CandidatesUnique.Num());
         }
@@ -1547,6 +1569,94 @@ bool FCryToolsLandscapePlacementTest::RunTest(const FString& Parameters)
         }
     }
     TestTrue(TEXT("All VEG category and uncategorized actors were imported"), ExpectedFolders.IsEmpty());
+
+    UPackage* SkeletalPackage = CreatePackage(*(FixtureRoot / TEXT("Skeletal/CryToolsFixtureCube")));
+    USkeletalMesh* FixtureSkeletalMesh = NewObject<USkeletalMesh>(SkeletalPackage, TEXT("CryToolsFixtureCube"), RF_Public | RF_Standalone);
+    USkeleton* FixtureSkeleton = NewObject<USkeleton>(SkeletalPackage, TEXT("CryToolsFixtureSkeleton"));
+    FReferenceSkeleton FixtureReference;
+    {
+        FReferenceSkeletonModifier Modifier(FixtureReference, FixtureSkeleton);
+        Modifier.Add(FMeshBoneInfo(FName(TEXT("root")), TEXT("root"), INDEX_NONE), FTransform::Identity);
+        Modifier.Add(FMeshBoneInfo(FName(TEXT("hinge")), TEXT("hinge"), 0), FTransform(FVector(10.0, 0.0, 0.0)));
+    }
+    FixtureSkeletalMesh->SetRefSkeleton(FixtureReference);
+    FixtureSkeletalMesh->SetSkeleton(FixtureSkeleton);
+    if (!TestTrue(TEXT("The fixture skeleton has a root and a hinge"), FixtureSkeleton->MergeAllBonesToBoneTree(FixtureSkeletalMesh, false)))
+    {
+        return false;
+    }
+    FAssetRegistryModule::AssetCreated(FixtureSkeletalMesh);
+    ON_SCOPE_EXIT { FAssetRegistryModule::AssetDeleted(FixtureSkeletalMesh); };
+    const FString CgaPath = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("CryToolsCGA"), TEXT(".grp"));
+    ON_SCOPE_EXIT { IFileManager::Get().Delete(*CgaPath); };
+    if (!TestTrue(TEXT("The mixed CGA fixture was written"), FFileHelper::SaveStringToFile(
+        TEXT("<Objects>")
+        TEXT("<Object Type=\"Entity\" Id=\"{01234567-89AB-CDEF-0123-456789ABCDEF}\" Layer=\"Animated\" Pos=\"31,40,2\" Angles=\"0,0,30\" Scale=\"1,2,3\">")
+        TEXT("<Properties objModel=\"CryToolsFixtureCube.CGA\"/></Object>")
+        TEXT("<Object Type=\"Brush\" Id=\"{FEDCBA98-7654-3210-FEDC-BA9876543210}\" Layer=\"Unposed\" Prefab=\"CryToolsFixtureCube.cga\" Pos=\"34,40,2\"/>")
+        TEXT("<Object Type=\"Brush\" Layer=\"CgaFallback\" Prefab=\"FixtureGrAsS.cga\" Pos=\"31,40,0\"/>")
+        TEXT("<Object Type=\"Brush\" Layer=\"Static\" Prefab=\"CryToolsFixtureCube.cgf\" Pos=\"31,40,0\"/>")
+        TEXT("</Objects>"), *CgaPath)))
+    {
+        return false;
+    }
+
+    const FString PosePath = FPaths::ChangeExtension(CgaPath, TEXT("poses.xml"));
+    ON_SCOPE_EXIT { IFileManager::Get().Delete(*PosePath); };
+    if (!TestTrue(TEXT("A sidecar provides a pose for one instance by GUID"), FFileHelper::SaveStringToFile(
+        TEXT("<CryToolsPoses Version=\"1\"><Object Id=\"01234567-89AB-CDEF-0123-456789ABCDEF\">")
+        TEXT("<Bone Name=\"hinge\" RefX=\"1,0,0\" RefY=\"0,1,0\" RefZ=\"0,0,1\" RefPos=\"0.1,0,0\" ")
+        TEXT("X=\"0,1,0\" Y=\"-1,0,0\" Z=\"0,0,1\" Pos=\"0.1,0,0\"/>")
+        TEXT("</Object></CryToolsPoses>"), *PosePath)))
+    {
+        return false;
+    }
+    Importer.ImportSaveRootPath = FixtureRoot;
+    Importer.ImportGRP(CgaPath);
+    int32 SkeletalActors = 0;
+    int32 PosedActors = 0;
+    for (TActorIterator<ASkeletalMeshActor> It(World); It; ++It)
+    {
+        ++SkeletalActors;
+        USkeletalMeshComponent* Component = It->GetSkeletalMeshComponent();
+        if (It->GetFolderPath() == FName(TEXT("Unposed")))
+        {
+            TestTrue(TEXT("An instance of the same mesh with another GUID has no imported animation"),
+                Component->GetSkeletalMeshAsset() == FixtureSkeletalMesh && Component->AnimationData.AnimToPlay == nullptr);
+            continue;
+        }
+        ++PosedActors;
+        TestTrue(TEXT("The CGA chooses the same-named Skeletal Mesh and retains the GRP transform and layer"),
+            Component->GetSkeletalMeshAsset() == FixtureSkeletalMesh &&
+            It->GetFolderPath() == FName(TEXT("Animated")) &&
+            It->GetActorLocation().Equals(FVector(1000.0, 100.0, -12648.0), 0.01) &&
+            It->GetActorRotation().Equals(FRotator(0.0, 60.0, 0.0), 0.01) &&
+            It->GetActorScale3D().Equals(FVector(1.0, 2.0, 3.0), 0.01));
+        const UAnimSequence* Pose = Cast<UAnimSequence>(Component->AnimationData.AnimToPlay.Get());
+        if (TestNotNull(TEXT("The imported actor references a saved pose sequence"), Pose))
+        {
+            TArray<FTransform> Frames;
+            Pose->GetDataModel()->GetBoneTrackTransforms(FName(TEXT("hinge")), Frames);
+            TestTrue(TEXT("The hinge retains its translation and receives the captured mirrored rotation"),
+                Frames.Num() == 2 && Frames[0].GetTranslation().Equals(FVector(10.0, 0.0, 0.0), 0.01) &&
+                Frames[0].GetRotation().Rotator().Equals(FRotator(0.0, -90.0, 0.0), 0.01) &&
+                Frames[0].Equals(Frames[1], 0.01));
+            TestFalse(TEXT("The saved pose does not play or loop"), Component->AnimationData.bSavedLooping || Component->AnimationData.bSavedPlaying);
+        }
+    }
+    int32 StaticMatches = 0;
+    for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
+    {
+        const UStaticMesh* Mesh = It->GetStaticMeshComponent()->GetStaticMesh();
+        if ((It->GetFolderPath() == FName(TEXT("CgaFallback")) && Mesh == GrassMesh) ||
+            (It->GetFolderPath() == FName(TEXT("Static")) && Mesh == FixtureMesh))
+        {
+            ++StaticMatches;
+        }
+    }
+    TestEqual(TEXT("The matched CGA spawns two Skeletal Mesh actors"), SkeletalActors, 2);
+    TestEqual(TEXT("Only the GUID with a snapshot receives a pose"), PosedActors, 1);
+    TestEqual(TEXT("Unmatched CGA and CGF still spawn Static Mesh actors"), StaticMatches, 2);
     return true;
 }
 #endif
@@ -2894,6 +3004,8 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
 
     TMap<FString, UStaticMesh*> MeshByPathKey;
     TMultiMap<FString, UStaticMesh*> MeshByShortName;
+    TMap<FString, const FAssetData*> SkeletalByPathKey;
+    TMultiMap<FString, const FAssetData*> SkeletalByShortName;
     TMap<FString, FVector> LastKnownLocationByLayer;
     CryImporter::FGRPTransformResolver TransformResolver(*RootNode);
     const FQuat GlobalYawQuat(FVector::UpVector, FMath::DegreesToRadians(CryImporter::GlobalYawOffsetDeg));
@@ -2917,6 +3029,8 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
     int32 ResolvedMeshCount = 0;
     int32 UnresolvedMeshCount = 0;
     int32 SpawnedActorCount = 0;
+    int32 AppliedPoseCount = 0;
+    const CryImporter::FGRPPoseSnapshots PoseSnapshots = CryImporter::ReadGRPPoseSnapshots(FilePath);
     const CryImporter::FEntityPrototypeModelMaps EntityPrototypeModelMaps =
         CryImporter::LoadEntityPrototypeModelMaps(FilePath);
 
@@ -2928,6 +3042,8 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
     AssetSearchRootPath = SearchRoot;
     Filter.PackagePaths.Add(FName(*SearchRoot));
     Filter.ClassPaths.Add(UStaticMesh::StaticClass()->GetClassPathName());
+    const FTopLevelAssetPath SkeletalClassPath = USkeletalMesh::StaticClass()->GetClassPathName();
+    Filter.ClassPaths.Add(SkeletalClassPath);
     Filter.bRecursivePaths = true;
 
     TArray<FAssetData> AssetList;
@@ -2935,21 +3051,13 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
 
     for (const FAssetData& Asset : AssetList)
     {
-        UStaticMesh* Mesh = Cast<UStaticMesh>(Asset.GetAsset());
-        if (!Mesh)
+        if (Asset.AssetClassPath == SkeletalClassPath)
         {
-            continue;
+            CryImporter::IndexMeshAsset(Asset, &Asset, SkeletalByPathKey, SkeletalByShortName);
         }
-
-        MeshByPathKey.Add(CryImporter::BuildAssetPathKey(Asset), Mesh);
-
-        TArray<FString> NameVariants;
-        CryImporter::AddUniqueString(NameVariants, Asset.AssetName.ToString().ToLower());
-        CryImporter::AddUniqueString(NameVariants, CryImporter::NormalizeNameKey(Asset.AssetName.ToString()));
-
-        for (const FString& NameKey : NameVariants)
+        else if (UStaticMesh* Mesh = Cast<UStaticMesh>(Asset.GetAsset()))
         {
-            MeshByShortName.Add(NameKey, Mesh);
+            CryImporter::IndexMeshAsset(Asset, Mesh, MeshByPathKey, MeshByShortName);
         }
     }
 
@@ -3018,48 +3126,24 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                     return;
                 }
 
+                USkeletalMesh* SkeletalMesh = nullptr;
+                const bool bCga = PrefabPath.EndsWith(TEXT(".cga"), ESearchCase::IgnoreCase);
+                if (bCga)
+                {
+                    const FAssetData* SkeletalAsset = nullptr;
+                    if (CryImporter::TryResolveMeshByCryPath(PrefabPath, SkeletalByPathKey, SkeletalByShortName, SkeletalAsset))
+                    {
+                        SkeletalMesh = Cast<USkeletalMesh>(SkeletalAsset->GetAsset());
+                    }
+                }
+
                 UStaticMesh* SelectedMesh = nullptr;
-
-                const TArray<FString> PathKeys = CryImporter::BuildPrefabPathKeyVariants(PrefabPath);
-                for (const FString& PathKey : PathKeys)
+                if (!SkeletalMesh)
                 {
-                    if (UStaticMesh** FoundByPath = MeshByPathKey.Find(PathKey))
-                    {
-                        SelectedMesh = *FoundByPath;
-                        break;
-                    }
+                    CryImporter::TryResolveMeshByCryPath(PrefabPath, MeshByPathKey, MeshByShortName, SelectedMesh);
                 }
 
-                if (!SelectedMesh)
-                {
-                    TArray<UStaticMesh*> CandidatesUnique;
-                    const TArray<FString> NameKeys = CryImporter::BuildShortNameVariants(PrefabPath);
-
-                    for (const FString& NameKey : NameKeys)
-                    {
-                        TArray<UStaticMesh*> Candidates;
-                        MeshByShortName.MultiFind(NameKey, Candidates);
-
-                        for (UStaticMesh* Candidate : Candidates)
-                        {
-                            CandidatesUnique.AddUnique(Candidate);
-                        }
-                    }
-
-                    if (CandidatesUnique.Num() == 1)
-                    {
-                        SelectedMesh = CandidatesUnique[0];
-                    }
-                    else if (CandidatesUnique.Num() > 1)
-                    {
-                        UE_LOG(LogTemp, Warning,
-                            TEXT("CryImporter: Ambiguous short-name match for '%s' (%d candidates). Skipping object."),
-                            *FPaths::GetBaseFilename(PrefabPath),
-                            CandidatesUnique.Num());
-                    }
-                }
-
-                if (SelectedMesh)
+                if (SkeletalMesh || SelectedMesh)
                 {
                     ++ResolvedMeshCount;
                     const CryImporter::FGRPLocalPlacement Local = CryImporter::ReadGRPLocalPlacement(*Node);
@@ -3113,16 +3197,36 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                         ++DebugLoggedTransforms;
                     }
 
-                    AStaticMeshActor* Actor = World->SpawnActor<AStaticMeshActor>(Location, Rotation);
+                    UClass* ActorClass = SkeletalMesh ? ASkeletalMeshActor::StaticClass() : AStaticMeshActor::StaticClass();
+                    AActor* Actor = World->SpawnActor<AActor>(ActorClass, Location, Rotation);
                     if (Actor)
                     {
                         ++SpawnedActorCount;
                         Actor->SetFlags(RF_Transactional);
                         Actor->Modify();
 
-                        if (UStaticMeshComponent* MeshComp = Actor->GetStaticMeshComponent())
+                        if (SkeletalMesh)
                         {
-                            MeshComp->SetStaticMesh(SelectedMesh);
+                            USkeletalMeshComponent* Component = CastChecked<ASkeletalMeshActor>(Actor)->GetSkeletalMeshComponent();
+                            Component->SetSkeletalMeshAsset(SkeletalMesh);
+                            FGuid Id;
+                            if (!PoseSnapshots.IsEmpty() && FGuid::Parse(ObjectId, Id))
+                            {
+                                if (const CryImporter::FCrySkeletonPose* Pose = PoseSnapshots.Find(Id))
+                                {
+                                    if (UAnimSequence* Sequence = CryImporter::CreateGRPPoseSequence(*SkeletalMesh, *Pose, Id,
+                                        CryImporter::SanitizeImportSaveRootPath(ImportSaveRootPath)))
+                                    {
+                                        Component->Modify();
+                                        Component->OverrideAnimationData(Sequence, false, false);
+                                        ++AppliedPoseCount;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            CastChecked<AStaticMeshActor>(Actor)->GetStaticMeshComponent()->SetStaticMesh(SelectedMesh);
                         }
 
                         Actor->SetActorScale3D(Scale3D);
@@ -3148,7 +3252,8 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
                     if (DebugLoggedUnresolved < 25)
                     {
                         UE_LOG(LogTemp, Warning,
-                            TEXT("CryImporter: No StaticMesh match for GRP object '%s' Type='%s' Model='%s'. Check Asset Search Root or imported mesh names."),
+                            TEXT("CryImporter: No %s match for GRP object '%s' Type='%s' Model='%s'. Check Asset Search Root or imported mesh names."),
+                            bCga ? TEXT("SkeletalMesh or StaticMesh") : TEXT("StaticMesh"),
                             *ObjectName,
                             *TypeString,
                             *PrefabPath);
@@ -3166,7 +3271,7 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
 
     ParseNode(RootNode);
     UE_LOG(LogTemp, Display,
-        TEXT("CryImporter: GRP import summary for '%s': model paths=%d, entity direct model paths=%d, entity prototype-library paths=%d, entity without model path=%d, resolved meshes=%d, unresolved meshes=%d, spawned actors=%d, assets scanned=%d, embedded entity prototypes=%d, entity library files=%d, entity library prototypes=%d, AssetSearchRoot='%s'."),
+        TEXT("CryImporter: GRP import summary for '%s': model paths=%d, entity direct model paths=%d, entity prototype-library paths=%d, entity without model path=%d, resolved meshes=%d, unresolved meshes=%d, spawned actors=%d, applied poses=%d, assets scanned=%d, embedded entity prototypes=%d, entity library files=%d, entity library prototypes=%d, AssetSearchRoot='%s'."),
         *FPaths::GetCleanFilename(FilePath),
         ObjectModelPathCount,
         EntityModelPathCount,
@@ -3175,6 +3280,7 @@ void FCryImporterModule::ImportGRP(const FString& FilePath)
         ResolvedMeshCount,
         UnresolvedMeshCount,
         SpawnedActorCount,
+        AppliedPoseCount,
         AssetList.Num(),
         EntityPrototypeModelMaps.EmbeddedPrototypeCount,
         EntityPrototypeModelMaps.LoadedFileCount,
